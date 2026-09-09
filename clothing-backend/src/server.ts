@@ -1,7 +1,6 @@
 import "dotenv/config";
 import express, { Request, Response } from "express";
 import cors from "cors";
-import mongoose from "mongoose";
 import productRoutes from "./routes/productRoutes";
 import authRoutes from "./routes/authRoutes";
 import watchlistRoutes from "./routes/watchlistRoutes";
@@ -75,13 +74,13 @@ app.use("/api/users", userRoutes);
 app.use(errorHandler);
 
 // ── Database + server start ───────────────────────────────────────
-mongoose
-  .connect(process.env.MONGO_URI as string)
-  .then(async () => {
-    console.log("🔌 Connected to MongoDB");
+pool
+  .getConnection()
+  .then(async (connection) => {
+    console.log("🔌 Connected to MySQL database: dopewear");
+    connection.release();
+
     await cleanupStaleRuns();
-    await mongoose.model("Product").syncIndexes();
-    console.log("✅ Database indexes synchronized");
 
     app.listen(PORT, () => {
       console.log(`🚀 Server running on port ${PORT}`);
@@ -91,7 +90,7 @@ mongoose
     console.log("📬 Weekly digest worker online.");
   })
   .catch((error) => {
-    console.error("❌ Failed to connect to MongoDB:", error);
+    console.error("❌ Failed to connect to MySQL:", error);
     process.exit(1);
   });
 
@@ -106,14 +105,3 @@ const shutdown = async (signal: string) => {
 
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
-
-async function testConnection() {
-  try {
-    const connection = await pool.getConnection();
-    console.log(" Successfully connected to MySQL database: dopewear");
-
-    connection.release();
-  } catch (error) {
-    console.error(" Database connection failed:", error);
-  }
-}

@@ -1,8 +1,5 @@
 // src/controllers/watchlistController.ts
 import { Response } from "express";
-import { UserModel } from "../models/User";
-import { ProductModel } from "../models/Product";
-import { priceAlertQueue } from "../queues/queues";
 import { AuthRequest } from "../middlewares/authMiddleware";
 import { RowDataPacket } from "mysql2/typings/mysql/lib/protocol/packets/RowDataPacket";
 import { pool } from "../db";
@@ -83,51 +80,5 @@ export const removeFromWatchlist = async (
   } catch (error) {
     console.error("Error removing from watchlist:", error);
     return res.status(500).json({ message: "Server error" });
-  }
-};
-
-export const notifyWatchlistUsers = async (
-  productId: string,
-  productName: string,
-  productLink: string,
-  oldPrice: number,
-  newPrice: number,
-  currency: string,
-  brandName: string,
-  runId: string,
-): Promise<void> => {
-  try {
-    const users = await UserModel.find({
-      "watchlist.productId": productId,
-    }).lean();
-
-    if (users.length === 0) return;
-
-    console.log(
-      `📧 Prepping price drop alerts for ${users.length} users on ${productName}`,
-    );
-
-    const jobs = users.map((user) => ({
-      name: "price-alert",
-      data: {
-        email: user.email,
-        productName,
-        productLink,
-        oldPrice,
-        newPrice,
-        currency,
-        brandName,
-        runId,
-      },
-    }));
-
-    const BATCH_SIZE = 1000;
-    for (let i = 0; i < jobs.length; i += BATCH_SIZE) {
-      const batch = jobs.slice(i, i + BATCH_SIZE);
-      await priceAlertQueue.addBulk(batch);
-      console.log(`✅ Queued batch of ${batch.length} emails...`);
-    }
-  } catch (error) {
-    console.error("Error queueing watchlist notifications:", error);
   }
 };

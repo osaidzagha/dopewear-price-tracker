@@ -1,8 +1,8 @@
 import { Browser, Page } from "puppeteer";
 import { Product } from "./interface";
-import { ProductModel } from "../models/Product";
 import { InterceptPage, asInterceptPage } from "./pageTypes";
-
+import { pool } from "../db";
+import { RowDataPacket, ResultSetHeader } from "mysql2";
 const shuffleArray = (array: any[]) =>
   [...array].sort(() => Math.random() - 0.5);
 
@@ -79,19 +79,49 @@ export const runScraperPipeline = async (
   console.log(
     `🧠 Fetching recent links (last ${staleThresholdDays} days) for Delta Skipping...`,
   );
-  const existingProducts = await ProductModel.find(
-    {
-      brand: brandName,
-      department: { $in: departments }, // FIX #3: scope to this job's departments only
-      updatedAt: { $gt: staleDate },
-    },
-    { link: 1, sizes: 1, price: 1 },
-  ).lean();
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT p.product_id,  p.product_link, p.product_price, GROUP_CONCAT(s.size_label) AS sizes
+    FROM products p 
+    JOIN brands b
+    ON p.brand_id = b.brand_id
+    JOIN departments d
+    ON p.department_id = d.department_id
+    LEFT JOIN sizes s 
+    ON p.product_id = s.product_id
+    WHERE b.brand_name = ? AND d.department_name IN (?) AND p.updated_at > ?
+    GROUP BY p.product_id`,
+    [brandName, departments, staleDate],
+  );
+
+  const [brandRows] = await pool.query<RowDataPacket[]>(
+    `SELECT brand_id FROM brands WHERE brand_name = ?`,
+    [brandName],
+  );
+  const brandId = brandRows[0]?.brand_id;
+  if (!brandId) {
+    throw new Error(`Brand '${brandName}' not found in database.`);
+  }
+  const [deptRows] = await pool.query<RowDataPacket[]>(
+    `SELECT * FROM departments`,
+  );
+
+  const departmentMap = new Map(
+    deptRows.map((d) => [d.department_name, d.department_id]),
+  );
+  const [catRows] = await pool.query<RowDataPacket[]>(
+    `SELECT category_id, category_name FROM categories`,
+  );
+  const categoryMap = new Map(
+    catRows.map((c) => [c.category_name.toLowerCase(), c.category_id]),
+  );
 
   const knownLinksMap = new Map(
-    existingProducts.map((p) => [
-      p.link ? p.link.split("?")[0].toLowerCase() : "",
-      { price: p.price, sizes: (p.sizes as string[]) || [] },
+    rows.map((p) => [
+      p.product_link ? p.product_link.split("?")[0].toLowerCase() : "",
+      {
+        price: Number(p.product_price),
+        sizes: p.sizes ? p.sizes.split(",") : [],
+      },
     ]),
   );
   console.log(
@@ -556,58 +586,86 @@ export const runScraperPipeline = async (
             sizes: product.sizes || [],
           });
 
-          // ─── BUILD UPDATE QUERY ───────────────────────────────────────
-          const updateQuery: any = {
-            $set: {
-              name: product.name,
-              price: product.price,
-              department: product.department,
-              originalPrice: product.originalPrice,
-              color: product.color,
-              description: product.description,
-              composition: product.composition,
-              images: product.images,
-              sizes: product.sizes,
-              videos: product.videos,
-              lastSeenAt: new Date(),
-              // OOS DETECTION: a product is available only if it has at least one size in stock.
-              // Brands without sizes (accessories, jewellery) are treated as always available
-              // unless they have historically had sizes.
-              available:
-                !product.sizes || product.sizes.length === 0
-                  ? false    // scraped with empty sizes = sold out
-                  : true,
-            },
-            $setOnInsert: {
-              timestamp: new Date(),
-              brand: product.brand,
-              category: cleanCategoryName,
-              link: product.link,
-              currency: product.currency,
-            },
-          };
+          const deptId = departmentMap.get(dept);
 
-          const pushes: any = {};
+          let categoryId = categoryMap.get(cleanCategoryName.toLowerCase());
+          if (!categoryId) {
+            const [insertCat] = await pool.query<ResultSetHeader>(
+              `INSERT INTO categories (category_name) VALUES (?)`,
+              [cleanCategoryName],
+            );
+            categoryId = insertCat.insertId;
+            categoryMap.set(cleanCategoryName.toLowerCase(), categoryId);
+          }
+
+          const [productResult] = await pool.query<ResultSetHeader>(
+            `INSERT INTO products (brand_ext_id, brand_id, department_id, category_id,product_name, product_price, original_price, currency,
+    product_link, product_color, product_description,product_composition, available, last_seen_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+  ON DUPLICATE KEY UPDATE
+    product_price = VALUES(product_price),
+    original_price = VALUES(original_price),
+    product_name = VALUES(product_name),
+    product_color = VALUES(product_color),
+    product_description = VALUES(product_description),
+    product_composition = VALUES(product_composition),
+    available = VALUES(available),
+    last_seen_at = NOW(),
+    updated_at = NOW(),
+    product_id = LAST_INSERT_ID(product_id)`,
+            [
+              product.id,
+              brandId,
+              deptId,
+              categoryId,
+              product.name,
+              product.price,
+              product.originalPrice ?? product.price,
+              product.currency || "TRY",
+              product.link,
+              product.color || null,
+              product.description || null,
+              product.composition || null,
+              !product.sizes || product.sizes.length === 0 ? 0 : 1,
+            ],
+          );
+
+          const productId = productResult.insertId;
+
+          const deleteImages = await pool.query<RowDataPacket[]>(
+            `DELETE FROM images WHERE product_id = ?`,
+            [productId],
+          );
+
+          if (product.images && product.images.length > 0) {
+            const imageRows = product.images.map((url, index) => [
+              productId,
+              url,
+              index,
+            ]);
+            await pool.query(
+              `INSERT INTO images (product_id, image_url, sort_order) VALUES ?`,
+              [imageRows],
+            );
+          }
+          await pool.query(`DELETE FROM sizes WHERE product_id = ?`, [
+            productId,
+          ]);
+
+          if (product.sizes && product.sizes.length > 0) {
+            const sizeRows = product.sizes.map((size) => [productId, size]);
+            await pool.query(
+              `INSERT INTO sizes (product_id, size_label) VALUES ?`,
+              [sizeRows],
+            );
+          }
+
           if (priceChanged) {
-            pushes.priceHistory = {
-              $each: [{ price: product.price, date: new Date() }],
-              $slice: -30,
-            };
+            await pool.query(
+              `INSERT INTO price_history (product_id, price_value, recorded_at) VALUES (?, ?, NOW())`,
+              [productId, product.price],
+            );
           }
-          if (sizesChanged && !isNew) {
-            pushes.stockHistory = {
-              $each: [{ sizes: product.sizes, date: new Date() }],
-              $slice: -30,
-            };
-          }
-          if (Object.keys(pushes).length > 0) {
-            updateQuery.$push = pushes;
-          }
-
-          await ProductModel.findOneAndUpdate({ id: product.id }, updateQuery, {
-            upsert: true,
-          });
-
           isNew ? newItems++ : updatedItems++;
 
           const tag = priceChanged
@@ -647,32 +705,6 @@ export const runScraperPipeline = async (
   }
 
   await page.close().catch(() => {});
-
-  // ─── STALE-DETECTION SWEEP ────────────────────────────────────────────────
-  // Products from this brand that haven't appeared in any category page for 14+
-  // days have almost certainly been delisted. Mark them available:false so they
-  // show with the OOS badge in the UI instead of looking like live products.
-  try {
-    const staleDate14 = new Date(Date.now() - 14 * 86400000);
-    const staleResult = await ProductModel.updateMany(
-      {
-        brand: brandName,
-        available: true,
-        $or: [
-          { lastSeenAt: { $lt: staleDate14 } },
-          { lastSeenAt: { $exists: false } },
-        ],
-      },
-      { $set: { available: false } },
-    );
-    if (staleResult.modifiedCount > 0) {
-      console.log(
-        `🗂️  Stale-detection: marked ${staleResult.modifiedCount} ${brandName} product(s) as unavailable (not seen in 14d).`,
-      );
-    }
-  } catch (err: any) {
-    console.log(`⚠️  Stale-detection sweep failed: ${err.message}`);
-  }
 
   return { newItems, updatedItems, errorCount };
 };
