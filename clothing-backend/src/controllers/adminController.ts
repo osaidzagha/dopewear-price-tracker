@@ -182,15 +182,34 @@ export const runScraper = async (
       res.status(400).json({ message: "brand not found" });
       return;
     }
-    const [result] = await pool.query<ResultSetHeader>(
-      `INSERT INTO scraper_runs (brand_id,status,started_at)
+
+    const conn = await pool.getConnection();
+    (await conn).beginTransaction();
+    let newRunId: number;
+
+    try {
+      const updateStatus = await conn.query<ResultSetHeader>(
+        `UPDATE scraper_runs SET status = 'error', completed_at = NOW() WHERE brand_id = ? AND status = 'running'`,
+        [brand.brand_id],
+      );
+      const [result] = await conn.query<ResultSetHeader>(
+        `INSERT INTO scraper_runs (brand_id,status,started_at)
       VALUES(?, 'running', NOW())`,
-      [brand.brand_id],
-    );
-    triggerScraper(targetSlug, result.insertId.toString(), false);
+        [brand.brand_id],
+      );
+      newRunId = result.insertId;
+      await conn.commit();
+    } catch (err) {
+      conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    triggerScraper(targetSlug, newRunId.toString(), false);
     res.status(202).json({
       message: `${brandName} scraper started in the background.`,
-      runId: result.insertId,
+      runId: newRunId,
     });
   } catch (err) {
     console.error("[AdminController] runScraper error:", err);

@@ -598,8 +598,11 @@ export const runScraperPipeline = async (
             categoryMap.set(cleanCategoryName.toLowerCase(), categoryId);
           }
 
-          const [productResult] = await pool.query<ResultSetHeader>(
-            `INSERT INTO products (brand_ext_id, brand_id, department_id, category_id,product_name, product_price, original_price, currency,
+          const conn = await pool.getConnection();
+          await conn.beginTransaction();
+          try {
+            const [productResult] = await conn.query<ResultSetHeader>(
+              `INSERT INTO products (brand_ext_id, brand_id, department_id, category_id,product_name, product_price, original_price, currency,
     product_link, product_color, product_description,product_composition, available, last_seen_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
   ON DUPLICATE KEY UPDATE
@@ -613,58 +616,64 @@ export const runScraperPipeline = async (
     last_seen_at = NOW(),
     updated_at = NOW(),
     product_id = LAST_INSERT_ID(product_id)`,
-            [
-              product.id,
-              brandId,
-              deptId,
-              categoryId,
-              product.name,
-              product.price,
-              product.originalPrice ?? product.price,
-              product.currency || "TRY",
-              product.link,
-              product.color || null,
-              product.description || null,
-              product.composition || null,
-              !product.sizes || product.sizes.length === 0 ? 0 : 1,
-            ],
-          );
+              [
+                product.id,
+                brandId,
+                deptId,
+                categoryId,
+                product.name,
+                product.price,
+                product.originalPrice ?? product.price,
+                product.currency || "TRY",
+                product.link,
+                product.color || null,
+                product.description || null,
+                product.composition || null,
+                !product.sizes || product.sizes.length === 0 ? 0 : 1,
+              ],
+            );
+            const productId = productResult.insertId;
 
-          const productId = productResult.insertId;
+            const deleteImages = await conn.query<RowDataPacket[]>(
+              `DELETE FROM images WHERE product_id = ?`,
+              [productId],
+            );
 
-          const deleteImages = await pool.query<RowDataPacket[]>(
-            `DELETE FROM images WHERE product_id = ?`,
-            [productId],
-          );
-
-          if (product.images && product.images.length > 0) {
-            const imageRows = product.images.map((url, index) => [
+            if (product.images && product.images.length > 0) {
+              const imageRows = product.images.map((url, index) => [
+                productId,
+                url,
+                index,
+              ]);
+              await conn.query(
+                `INSERT INTO images (product_id, image_url) VALUES ?`,
+                [imageRows],
+              );
+            }
+            await conn.query(`DELETE FROM sizes WHERE product_id = ?`, [
               productId,
-              url,
-              index,
             ]);
-            await pool.query(
-              `INSERT INTO images (product_id, image_url, sort_order) VALUES ?`,
-              [imageRows],
-            );
-          }
-          await pool.query(`DELETE FROM sizes WHERE product_id = ?`, [
-            productId,
-          ]);
 
-          if (product.sizes && product.sizes.length > 0) {
-            const sizeRows = product.sizes.map((size) => [productId, size]);
-            await pool.query(
-              `INSERT INTO sizes (product_id, size_label) VALUES ?`,
-              [sizeRows],
-            );
-          }
+            if (product.sizes && product.sizes.length > 0) {
+              const sizeRows = product.sizes.map((size) => [productId, size]);
+              await conn.query(
+                `INSERT INTO sizes (product_id, size_label) VALUES ?`,
+                [sizeRows],
+              );
+            }
 
-          if (priceChanged) {
-            await pool.query(
-              `INSERT INTO price_history (product_id, price_value, recorded_at) VALUES (?, ?, NOW())`,
-              [productId, product.price],
-            );
+            if (priceChanged) {
+              await conn.query(
+                `INSERT INTO price_history (product_id, price_value, recorded_at) VALUES (?, ?, NOW())`,
+                [productId, product.price],
+              );
+            }
+            await conn.commit();
+          } catch (err) {
+            await conn.rollback();
+            throw err;
+          } finally {
+            conn.release();
           }
           isNew ? newItems++ : updatedItems++;
 
