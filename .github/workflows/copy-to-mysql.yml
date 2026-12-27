@@ -23,22 +23,18 @@ jobs:
         working-directory: clothing-backend
         env:
           PUPPETEER_SKIP_DOWNLOAD: "true"
-      - name: Clear the earlier partial copy
+      - name: Start the server on the new database and call it
         working-directory: clothing-backend
         run: |
-          cat > clear.ts <<'EOS'
-          import { pool } from "./src/db";
-          (async () => {
-            const [t] = await pool.query<any[]>("SELECT table_name AS n FROM information_schema.tables WHERE table_schema = DATABASE()");
-            const c = await pool.getConnection();
-            await c.query("SET FOREIGN_KEY_CHECKS = 0");
-            for (const r of t) await c.query("DROP TABLE IF EXISTS ??", [r.n]);
-            console.log("cleared", t.length); c.release(); await pool.end();
-          })().catch((e) => { console.error(e.message); process.exit(1); });
-          EOS
-          npx tsx clear.ts
+          export JWT_SECRET=test PORT=8099 GOOGLE_CLIENT_ID=x GOOGLE_CLIENT_SECRET=x API_URL=http://localhost:8099 CLIENT_URL=http://localhost REDIS_URL=redis://localhost:6379
+          npx tsc
+          node dist/server.js > server.log 2>&1 &
+          sleep 12
+          for u in "/" "/api/products?page=1&limit=3" "/api/products?search=dress&limit=2" "/api/products?department=WOMAN&brand=Zara&sort=price_asc&limit=2" "/api/products/featured" "/api/products/trending" "/api/products/categories?department=WOMAN" "/api/products/suggestions?q=jeans" "/api/products/27017787" "/api/products/27017787/related" "/api/admin/dashboard"; do
+            printf 'CALL %s ' "$u"; curl -s -o out.json -w '%{http_code} %{time_total}s %{size_download}b ' "http://localhost:8099$u"; head -c 260 out.json; echo
+          done
+          echo "--- log"; grep -v -i redis server.log | head -40
         env:
-          MONGO_URI: ${{ secrets.MONGO_URI }}
           MYSQL_HOST: ${{ vars.MYSQL_HOST }}
           MYSQL_PORT: "4000"
           MYSQL_USER: ${{ vars.MYSQL_USER }}
@@ -46,45 +42,7 @@ jobs:
           MYSQL_SSL: "true"
           # The secret holds the database password
           MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
-      - run: npx tsx db/copyFromMongo.ts
-        working-directory: clothing-backend
-        env:
-          MONGO_URI: ${{ secrets.MONGO_URI }}
-          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
-          MYSQL_PORT: "4000"
-          MYSQL_USER: ${{ vars.MYSQL_USER }}
-          MYSQL_DATABASE: dopewear
-          MYSQL_SSL: "true"
-          # The secret holds the database password
-          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
-      - name: Compare both databases
-        working-directory: clothing-backend
-        run: |
-          cat > compare.ts <<'EOS'
-          import { MongoClient } from "mongodb";
-          import { pool } from "./src/db";
-          (async () => {
-            const m = new MongoClient(process.env.MONGO_URI!); await m.connect(); const db = m.db();
-            const tot: any = { products: 0, price: 0, images: 0, sizes: 0, history: 0, watch: 0 };
-            for await (const p of db.collection("products").find({}, { projection: { price: 1, images: 1, sizes: 1, priceHistory: 1 } })) {
-              tot.products++; tot.price += p.price; tot.images += (p.images ?? []).filter(Boolean).length;
-              tot.sizes += (p.sizes ?? []).filter(Boolean).length; tot.history += (p.priceHistory ?? []).length;
-            }
-            for await (const u of db.collection("users").find()) tot.watch += (u.watchlist ?? []).length;
-            tot.price = Math.round(tot.price); console.log("MongoDB", JSON.stringify(tot));
-            const n = async (q: string) => Number((await pool.query<any[]>(q))[0][0].n);
-            console.log("MySQL  ", JSON.stringify({ products: await n("SELECT COUNT(*) n FROM products"), price: Math.round(await n("SELECT SUM(product_price) n FROM products")),
-              images: await n("SELECT COUNT(*) n FROM images"), sizes: await n("SELECT COUNT(*) n FROM sizes"), history: await n("SELECT COUNT(*) n FROM price_history"), watch: await n("SELECT COUNT(*) n FROM watchlists") }));
-            await m.close(); await pool.end();
-          })().catch((e) => { console.error(e.message); process.exit(1); });
-          EOS
-          npx tsx compare.ts
-        env:
-          MONGO_URI: ${{ secrets.MONGO_URI }}
-          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
-          MYSQL_PORT: "4000"
-          MYSQL_USER: ${{ vars.MYSQL_USER }}
-          MYSQL_DATABASE: dopewear
-          MYSQL_SSL: "true"
-          # The secret holds the database password
-          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
