@@ -141,7 +141,7 @@ const FEATURES = [
   {
     label: "Track",
     statement: ["Prices,", "watched."],
-    desc: "Checked daily across Zara, Mango & Massimo Dutti.",
+    desc: "Price history across Zara, Mango & Massimo Dutti.",
   },
   {
     label: "Compare",
@@ -876,7 +876,7 @@ export default function Home() {
             </h1>
 
             <p className="font-sans text-[14px] leading-[1.9] text-textSecondary dark:text-textSecondary-dark max-w-[300px] animate-slide-up [animation-delay:300ms] [animation-fill-mode:both]">
-              Daily price tracking across Zara, Mango & Massimo Dutti.
+              Price tracking across Zara, Mango & Massimo Dutti.
               <br />
               Set a target — get alerted the moment it hits.
             </p>
