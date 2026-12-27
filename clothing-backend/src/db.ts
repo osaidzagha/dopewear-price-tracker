@@ -48,3 +48,42 @@ export const pool = mysql.createPool({
 pool.on("connection", (conn) => {
   conn.query("SET time_zone = '+00:00'");
 });
+
+// A dropped connection to a hosted database can leave a query waiting for
+// minutes. Give up after a few seconds, discard that connection and try reads
+// once more. Writes are never repeated.
+const QUERY_TIMEOUT_MS = 8000;
+
+const runOnce = async (sql: string, values?: unknown) => {
+  const conn = await pool.getConnection();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const result = await Promise.race([
+      conn.query(sql, values as any[]),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(Object.assign(new Error("Database query timed out"), { fatal: true })),
+          QUERY_TIMEOUT_MS,
+        );
+      }),
+    ]);
+    conn.release();
+    return result;
+  } catch (err) {
+    if ((err as { fatal?: boolean }).fatal) conn.destroy();
+    else conn.release();
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+pool.query = (async (sql: string, values?: unknown) => {
+  try {
+    return await runOnce(sql, values);
+  } catch (err) {
+    const lostConnection = (err as { fatal?: boolean }).fatal;
+    if (lostConnection && /^\s*SELECT\b/i.test(sql)) return runOnce(sql, values);
+    throw err;
+  }
+}) as typeof pool.query;
