@@ -32,6 +32,21 @@ const departmentOf = (raw: unknown): "MAN" | "WOMAN" | null => {
   return null;
 };
 
+// Early Mango products have no department, but their Turkish link names it
+const departmentFromLink = (link: unknown): "MAN" | "WOMAN" | null => {
+  const l = String(link ?? "").toLowerCase();
+  if (/\/(kadin|kadın|woman|women)(\/|$)/.test(l)) return "WOMAN";
+  if (/\/(erkek|man|men)(\/|$)/.test(l)) return "MAN";
+  return null;
+};
+
+// Runs were saved under both brand names and scraper names, such as "zara-man"
+const runBrand = (raw: unknown) =>
+  String(raw ?? "")
+    .toLowerCase()
+    .replace(/-(man|woman)$/, "")
+    .replace(/-/g, " ");
+
 export async function loadSchema(pool: Pool) {
   const sql = readFileSync(join(__dirname, "schema.sql"), "utf8").replace(/^--.*$/gm, "");
   for (const statement of sql.split(";").map((x) => x.trim()).filter(Boolean)) {
@@ -122,7 +137,7 @@ export async function copyData(source: Source, pool: Pool) {
 
   for await (const p of source.products) {
     const brandId = brands.get(String(p.brand ?? "").toLowerCase());
-    const department = departmentOf(p.department);
+    const department = departmentOf(p.department) ?? departmentFromLink(p.link);
     if (!brandId || !department || typeof p.price !== "number" || !p.name || !p.link) {
       report.skipped.push(`product ${p.id}: missing or unknown brand, department, price, name or link`);
       continue;
@@ -200,8 +215,11 @@ export async function copyData(source: Source, pool: Pool) {
   }
 
   for await (const run of source.runs) {
-    const brandId = brands.get(String(run.brand ?? "").toLowerCase());
-    if (!brandId) continue;
+    const brandId = brands.get(runBrand(run.brand));
+    if (!brandId) {
+      report.skipped.push(`run for ${run.brand}: brand not in the catalogue`);
+      continue;
+    }
     await pool.query("INSERT INTO scraper_runs SET ?", {
       brand_id: brandId,
       status: run.status === "success" ? "success" : "error",
