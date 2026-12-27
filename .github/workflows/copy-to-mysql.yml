@@ -23,24 +23,68 @@ jobs:
         working-directory: clothing-backend
         env:
           PUPPETEER_SKIP_DOWNLOAD: "true"
-      - name: Show links without a department
+      - name: Clear the earlier partial copy
+        working-directory: clothing-backend
+        run: |
+          cat > clear.ts <<'EOS'
+          import { pool } from "./src/db";
+          (async () => {
+            const [t] = await pool.query<any[]>("SELECT table_name AS n FROM information_schema.tables WHERE table_schema = DATABASE()");
+            const c = await pool.getConnection();
+            await c.query("SET FOREIGN_KEY_CHECKS = 0");
+            for (const r of t) await c.query("DROP TABLE IF EXISTS ??", [r.n]);
+            console.log("cleared", t.length); c.release(); await pool.end();
+          })().catch((e) => { console.error(e.message); process.exit(1); });
+          EOS
+          npx tsx clear.ts
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
+          MYSQL_PORT: "4000"
+          MYSQL_USER: ${{ vars.MYSQL_USER }}
+          MYSQL_DATABASE: dopewear
+          MYSQL_SSL: "true"
+          # The secret holds the database password
+          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
+      - run: npx tsx db/copyFromMongo.ts
         working-directory: clothing-backend
         env:
           MONGO_URI: ${{ secrets.MONGO_URI }}
+          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
+          MYSQL_PORT: "4000"
+          MYSQL_USER: ${{ vars.MYSQL_USER }}
+          MYSQL_DATABASE: dopewear
+          MYSQL_SSL: "true"
+          # The secret holds the database password
+          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
+      - name: Compare both databases
+        working-directory: clothing-backend
         run: |
-          cat > check.js <<'EOS'
-          const { MongoClient } = require("mongodb");
+          cat > compare.ts <<'EOS'
+          import { MongoClient } from "mongodb";
+          import { pool } from "./src/db";
           (async () => {
-            const m = new MongoClient(process.env.MONGO_URI); await m.connect(); const g = {}; const live = {};
-            for await (const p of m.db().collection("products").find({ department: { $exists: false } })) {
-              const l = String(p.link || "none");
-              const k = l.replace(/https?:\/\//, "").split("/").slice(0, 6).join("/") + " | cat=" + p.category;
-              if (/\/(erkek|kadin|man|woman|men|women)(\/|$)/i.test(l)) continue;
-              (g[k] = g[k] || { n: 0, ex: l, name: p.name }).n++;
+            const m = new MongoClient(process.env.MONGO_URI!); await m.connect(); const db = m.db();
+            const tot: any = { products: 0, price: 0, images: 0, sizes: 0, history: 0, watch: 0 };
+            for await (const p of db.collection("products").find({}, { projection: { price: 1, images: 1, sizes: 1, priceHistory: 1 } })) {
+              tot.products++; tot.price += p.price; tot.images += (p.images ?? []).filter(Boolean).length;
+              tot.sizes += (p.sizes ?? []).filter(Boolean).length; tot.history += (p.priceHistory ?? []).length;
             }
-            for (const [k, v] of Object.entries(g).sort((a, b) => b[1].n - a[1].n).slice(0, 40)) console.log("ROW", v.n, k, v.ex, v.name);
-            for await (const r of m.db().collection("scraperruns").aggregate([{ $group: { _id: "$brand", n: { $sum: 1 } } }])) console.log("RUN", r._id, r.n);
-            await m.close();
+            for await (const u of db.collection("users").find()) tot.watch += (u.watchlist ?? []).length;
+            tot.price = Math.round(tot.price); console.log("MongoDB", JSON.stringify(tot));
+            const n = async (q: string) => Number((await pool.query<any[]>(q))[0][0].n);
+            console.log("MySQL  ", JSON.stringify({ products: await n("SELECT COUNT(*) n FROM products"), price: Math.round(await n("SELECT SUM(product_price) n FROM products")),
+              images: await n("SELECT COUNT(*) n FROM images"), sizes: await n("SELECT COUNT(*) n FROM sizes"), history: await n("SELECT COUNT(*) n FROM price_history"), watch: await n("SELECT COUNT(*) n FROM watchlists") }));
+            await m.close(); await pool.end();
           })().catch((e) => { console.error(e.message); process.exit(1); });
           EOS
-          node check.js
+          npx tsx compare.ts
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
+          MYSQL_PORT: "4000"
+          MYSQL_USER: ${{ vars.MYSQL_USER }}
+          MYSQL_DATABASE: dopewear
+          MYSQL_SSL: "true"
+          # The secret holds the database password
+          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
