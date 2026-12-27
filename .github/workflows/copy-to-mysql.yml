@@ -1,0 +1,30 @@
+name: Copy data to MySQL
+
+# One-off job. Reads the current database and fills the new MySQL one.
+# Safe to re-run: it stops if the MySQL database already has products.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: mysql-cutover
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm ci
+        working-directory: clothing-backend
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+      - run: npx tsx db/copyFromMongo.ts
+        working-directory: clothing-backend
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          MYSQL_URL: ${{ secrets.MYSQL_URL }}
