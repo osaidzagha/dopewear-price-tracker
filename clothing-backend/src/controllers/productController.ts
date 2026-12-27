@@ -445,8 +445,9 @@ export const getRelatedProducts = async (req: Request, res: Response) => {
   try {
     const id = req.params.id;
     const [productRows] = await pool.query<RowDataPacket[]>(
-      "SELECT department_id, category_id FROM products WHERE product_id = ?",
-      [id],
+      `SELECT product_id, department_id, category_id FROM products
+       WHERE product_id = ? OR brand_ext_id = ? ORDER BY product_id = ? DESC LIMIT 1`,
+      [id, id, id],
     );
     const product = productRows[0];
     if (!product) {
@@ -458,7 +459,7 @@ p.product_link AS link, p.product_color AS color, p.available, b.brand_name AS b
 FROM products p  JOIN brands b ON p.brand_id = b.brand_id JOIN departments d ON p.department_id = d.department_id
  WHERE p.department_id = ? AND p.category_id = ? AND p.product_id != ? AND p.available = 1
   LIMIT 4`,
-      [product.department_id, product.category_id, id],
+      [product.department_id, product.category_id, product.product_id],
     );
     const relatedProducts = await attachImages(relatedRows);
     return res.status(200).json(relatedProducts);

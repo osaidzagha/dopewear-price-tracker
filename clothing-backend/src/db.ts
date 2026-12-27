@@ -30,6 +30,12 @@ export const pool = mysql.createPool({
   ...connection(),
   // Return DECIMAL prices as numbers, as the frontend expects
   decimalNumbers: true,
+  // Return TINYINT(1) flags as true or false, as the frontend expects
+  typeCast: (field, next) => {
+    if (field.type !== "TINY" || field.length !== 1) return next();
+    const value = field.string();
+    return value === null ? null : value === "1";
+  },
   // Store and read timestamps as UTC wherever the code runs
   timezone: "Z",
   // Hosted databases drop idle connections

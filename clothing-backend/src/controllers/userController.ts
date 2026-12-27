@@ -95,10 +95,10 @@ export const updatePassword = async (
       return;
     }
 
-    if (newPassword.length < 6) {
+    if (newPassword.length < 8) {
       res
         .status(400)
-        .json({ message: "New password must be at least 6 characters." });
+        .json({ message: "New password must be at least 8 characters." });
       return;
     }
 
