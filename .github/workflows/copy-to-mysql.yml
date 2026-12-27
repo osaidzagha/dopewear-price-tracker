@@ -23,32 +23,17 @@ jobs:
         working-directory: clothing-backend
         env:
           PUPPETEER_SKIP_DOWNLOAD: "true"
-      - name: Time the search queries
+      - name: Start the server on the new database and call it
         working-directory: clothing-backend
         run: |
-          cat > timeit.ts <<'EOS'
-          import { pool } from "./src/db";
-          const F = "FROM products p JOIN brands b ON p.brand_id = b.brand_id JOIN departments d ON p.department_id = d.department_id LEFT JOIN categories c ON p.category_id = c.category_id";
-          const W = "(p.product_name LIKE ? OR b.brand_name LIKE ? OR p.product_color LIKE ? OR c.category_name LIKE ?)";
-          const Q: Record<string, string> = {
-            count: `SELECT COUNT(*) AS total ${F} WHERE ${W}`,
-            list: `SELECT p.product_id, p.product_name ${F} WHERE ${W} ORDER BY p.created_at DESC, p.product_id DESC LIMIT 20`,
-            sizes: `SELECT DISTINCT sz.size_label AS size ${F} JOIN sizes sz ON sz.product_id = p.product_id WHERE ${W} AND sz.size_label <> '' ORDER BY size`,
-            colors: `SELECT p.product_color AS color, COUNT(*) AS total ${F} WHERE ${W} AND p.product_color REGEXP '[a-zA-Z]' AND p.product_color <> 'Default' GROUP BY p.product_color ORDER BY total DESC LIMIT 50`,
-          };
-          const go = async (k: string, w: string) => {
-            const t = Date.now(); const a = "%" + w + "%";
-            try { const r = await Promise.race([pool.query<any[]>({ sql: Q[k]!, timeout: 25000 }, [a, a, a, a]), new Promise<never>((_, j) => setTimeout(() => j(new Error("no answer in 30s")), 30000))]);
-              return `${k}:${Date.now() - t}ms/${r[0].length}`; } catch (e: any) { return `${k}:FAIL ${Date.now() - t}ms ${e.message}`; }
-          };
-          (async () => {
-            for (const k of Object.keys(Q)) console.log("SINGLE", await go(k, "dress"));
-            for (let i = 0; i < 25; i++) { const w = ["dress", "jeans", "shirt", "black", "bag"][i % 5]!; console.log("ROUND", i, w, (await Promise.all(Object.keys(Q).map((k) => go(k, w)))).join(" ")); }
-            for (const k of Object.keys(Q)) { const [r] = await pool.query<any[]>({ sql: "EXPLAIN ANALYZE " + Q[k], timeout: 40000 }, Array(4).fill("%dress%")); for (const x of r) console.log("PLAN", k, x.id, "rows", x.actRows, String(x["execution info"]).slice(0, 60)); }
-            process.exit(0);
-          })().catch((e) => { console.error("PLAN error", e.message); process.exit(1); });
-          EOS
-          npx tsx timeit.ts
+          export JWT_SECRET=test PORT=8099 GOOGLE_CLIENT_ID=x GOOGLE_CLIENT_SECRET=x API_URL=http://localhost:8099 CLIENT_URL=http://localhost REDIS_URL=redis://localhost:6379
+          npx tsc
+          node dist/server.js > server.log 2>&1 &
+          sleep 12
+          for round in 1 2 3; do for u in "/" "/api/products?page=1&limit=3" "/api/products?search=dress&limit=2" "/api/products?department=WOMAN&brand=Zara&sort=price_asc&limit=2" "/api/products/featured" "/api/products/trending" "/api/products/categories?department=WOMAN" "/api/products/suggestions?q=jeans" "/api/products/27017787" "/api/products/27017787/related" "/api/admin/dashboard" "/api/products?available=false&limit=1"; do
+            printf 'CALL %s ' "$u"; curl -s -m 40 -o out.json -w '%{http_code} %{time_total}s %{size_download}b ' "http://localhost:8099$u"; head -c 60 out.json; echo
+          done; done
+          echo "--- log"; grep -v -i redis server.log | head -40
         env:
           MYSQL_HOST: ${{ vars.MYSQL_HOST }}
           MYSQL_PORT: "4000"
@@ -57,3 +42,7 @@ jobs:
           MYSQL_SSL: "true"
           # The secret holds the database password
           MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
