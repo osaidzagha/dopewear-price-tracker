@@ -2,8 +2,8 @@
 
 MySQL. The tables are in `schema.sql`.
 
-- Hosted: set `MYSQL_URL` (`mysql://user:password@host:port/database`). Connections use verified TLS.
-- Local: set `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_DATABASE`.
+- Set `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and `MYSQL_DATABASE`.
+- Hosted databases also need `MYSQL_SSL=true`, which turns on verified TLS. A single `MYSQL_URL` works too and always uses TLS.
 
 The server exits on start if it cannot reach the database.
 

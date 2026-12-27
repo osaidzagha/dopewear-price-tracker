@@ -1,8 +1,9 @@
 import mysql, { PoolOptions } from "mysql2/promise";
 import { env } from "process";
 
-// Hosted databases: one MYSQL_URL, always over verified TLS.
-// Local development: the separate MYSQL_* values.
+// Use the separate MYSQL_* values, or a single MYSQL_URL.
+// Hosted databases need verified TLS: MYSQL_URL always uses it, and
+// MYSQL_SSL=true turns it on for the separate values.
 const connection = (): PoolOptions => {
   if (!env.MYSQL_URL) {
     return {
@@ -11,6 +12,7 @@ const connection = (): PoolOptions => {
       user: env.MYSQL_USER,
       password: env.MYSQL_PASSWORD,
       database: env.MYSQL_DATABASE,
+      ...(env.MYSQL_SSL === "true" && { ssl: { minVersion: "TLSv1.2" } }),
     };
   }
   const url = new URL(env.MYSQL_URL.trim());
