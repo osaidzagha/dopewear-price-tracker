@@ -23,30 +23,68 @@ jobs:
         working-directory: clothing-backend
         env:
           PUPPETEER_SKIP_DOWNLOAD: "true"
-      - name: Count why records were left out
+      - name: Clear the earlier partial copy
+        working-directory: clothing-backend
+        run: |
+          cat > clear.ts <<'EOS'
+          import { pool } from "./src/db";
+          (async () => {
+            const [t] = await pool.query<any[]>("SELECT table_name AS n FROM information_schema.tables WHERE table_schema = DATABASE()");
+            const c = await pool.getConnection();
+            await c.query("SET FOREIGN_KEY_CHECKS = 0");
+            for (const r of t) await c.query("DROP TABLE IF EXISTS ??", [r.n]);
+            console.log("cleared", t.length); c.release(); await pool.end();
+          })().catch((e) => { console.error(e.message); process.exit(1); });
+          EOS
+          npx tsx clear.ts
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
+          MYSQL_PORT: "4000"
+          MYSQL_USER: ${{ vars.MYSQL_USER }}
+          MYSQL_DATABASE: dopewear
+          MYSQL_SSL: "true"
+          # The secret holds the database password
+          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
+      - run: npx tsx db/copyFromMongo.ts
         working-directory: clothing-backend
         env:
           MONGO_URI: ${{ secrets.MONGO_URI }}
+          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
+          MYSQL_PORT: "4000"
+          MYSQL_USER: ${{ vars.MYSQL_USER }}
+          MYSQL_DATABASE: dopewear
+          MYSQL_SSL: "true"
+          # The secret holds the database password
+          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
+      - name: Compare both databases
+        working-directory: clothing-backend
         run: |
-          cat > check.js <<'EOS'
-          const { MongoClient } = require("mongodb");
+          cat > compare.ts <<'EOS'
+          import { MongoClient } from "mongodb";
+          import { pool } from "./src/db";
           (async () => {
-            const m = new MongoClient(process.env.MONGO_URI); await m.connect(); const db = m.db();
-            const P = db.collection("products"); const by = {}; const samples = {};
-            const live = {};
-            for await (const p of P.find({}, { projection: { brand: 1, department: 1, price: 1, name: 1, link: 1, id: 1, images: { $slice: 1 }, available: 1, createdAt: 1, timestamp: 1, category: 1, originalPrice: 1, lastSeenAt: 1 } })) {
-              const why = [];
-              if (!["zara","massimo dutti","bershka","pull&bear"].includes(String(p.brand ?? "").toLowerCase())) why.push("brand=" + p.brand);
-              if (!/\b(woman|women|womens|man|men|mens)\b/i.test(String(p.department ?? ""))) why.push("department=" + p.department);
-              if (typeof p.price !== "number") why.push("price:" + (p.price === null ? "null" : typeof p.price));
-              if (!p.name) why.push("name"); if (!p.link) why.push("link");
-              const k = p.brand + " | " + (why.join(", ") || "ok"); by[k] = (by[k] || 0) + 1;
-              if (why.length && !samples[k]) samples[k] = JSON.stringify(p).slice(0, 500);
+            const m = new MongoClient(process.env.MONGO_URI!); await m.connect(); const db = m.db();
+            const tot: any = { products: 0, price: 0, images: 0, sizes: 0, history: 0, watch: 0 };
+            for await (const p of db.collection("products").find({}, { projection: { price: 1, images: 1, sizes: 1, priceHistory: 1 } })) {
+              tot.products++; tot.price += p.price; tot.images += (p.images ?? []).filter(Boolean).length;
+              tot.sizes += (p.sizes ?? []).filter(Boolean).length; tot.history += (p.priceHistory ?? []).length;
             }
-            console.log(JSON.stringify(by, null, 1)); console.log(JSON.stringify(samples, null, 1));
-            console.log("runs", JSON.stringify(await db.collection("scraperruns").aggregate([{ $group: { _id: { brand: "$brand", status: "$status" }, n: { $sum: 1 }, last: { $max: "$startedAt" } } }]).toArray()));
-            console.log("watch", JSON.stringify(await db.collection("users").aggregate([{ $project: { n: { $size: { $ifNull: ["$watchlist", []] } } } }, { $group: { _id: null, n: { $sum: "$n" } } }]).toArray()));
-            await m.close();
+            for await (const u of db.collection("users").find()) tot.watch += (u.watchlist ?? []).length;
+            tot.price = Math.round(tot.price); console.log("MongoDB", JSON.stringify(tot));
+            const n = async (q: string) => Number((await pool.query<any[]>(q))[0][0].n);
+            console.log("MySQL  ", JSON.stringify({ products: await n("SELECT COUNT(*) n FROM products"), price: Math.round(await n("SELECT SUM(product_price) n FROM products")),
+              images: await n("SELECT COUNT(*) n FROM images"), sizes: await n("SELECT COUNT(*) n FROM sizes"), history: await n("SELECT COUNT(*) n FROM price_history"), watch: await n("SELECT COUNT(*) n FROM watchlists") }));
+            await m.close(); await pool.end();
           })().catch((e) => { console.error(e.message); process.exit(1); });
           EOS
-          node check.js
+          npx tsx compare.ts
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
+          MYSQL_PORT: "4000"
+          MYSQL_USER: ${{ vars.MYSQL_USER }}
+          MYSQL_DATABASE: dopewear
+          MYSQL_SSL: "true"
+          # The secret holds the database password
+          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
