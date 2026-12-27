@@ -1,7 +1,7 @@
 import { Worker, Job } from "bullmq";
 import { redisConnection } from "./queues";
-import { UserModel } from "../models/User";
-import { ProductModel } from "../models/Product";
+import { pool } from "../db";
+import { RowDataPacket } from "mysql2";
 import { sendWeeklyDigestEmail } from "../utils/sendEmail";
 
 const DIGEST_TOP_N = 5;
@@ -11,68 +11,37 @@ export const weeklyDigestWorker = new Worker(
   async (job: Job) => {
     console.log("📬 Running weekly digest job...");
 
-    // Top N deals by discount % updated in the last 7 days
     const oneWeekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
-    const topDeals = await ProductModel.aggregate([
-      {
-        $match: {
-          originalPrice: { $exists: true, $ne: null, $gt: 0 },
-          $expr: { $gt: ["$originalPrice", "$price"] },
-          updatedAt: { $gte: oneWeekAgo },
-          available: { $ne: false },
-        },
-      },
-      {
-        $addFields: {
-          dropPct: {
-            $multiply: [
-              {
-                $divide: [
-                  { $subtract: ["$originalPrice", "$price"] },
-                  "$originalPrice",
-                ],
-              },
-              100,
-            ],
-          },
-        },
-      },
-      { $sort: { dropPct: -1 } },
-      { $limit: DIGEST_TOP_N },
-      {
-        $project: {
-          name: 1,
-          brand: 1,
-          link: 1,
-          price: 1,
-          originalPrice: 1,
-          currency: 1,
-        },
-      },
-    ]);
+    const [deals] = await pool.query<RowDataPacket[]>(
+      `SELECT 
+         p.product_name AS name,
+         b.brand_name AS brand,
+         p.product_link AS link,
+         p.product_price AS price,
+         p.original_price AS originalPrice,
+         p.currency,
+         ((p.original_price - p.product_price) / p.original_price * 100) AS drop_pct
+       FROM products p
+       JOIN brands b ON p.brand_id = b.brand_id
+       WHERE p.original_price > p.product_price
+         AND p.updated_at >= ?
+         AND p.available = 1
+       ORDER BY drop_pct DESC
+       LIMIT ?`,
+      [oneWeekAgo, DIGEST_TOP_N],
+    );
 
-    if (topDeals.length === 0) {
+    if (deals.length === 0) {
       console.log("📬 No qualifying deals this week — skipping digest.");
       return;
     }
 
-    const deals = topDeals.map((p: any) => ({
-      name: p.name,
-      brand: p.brand,
-      link: p.link,
-      price: p.price,
-      originalPrice: p.originalPrice,
-      currency: p.currency,
-    }));
-
-    // All verified users with alerts enabled
-    const users = await UserModel.find({
-      isVerified: true,
-      "preferences.priceAlertEnabled": { $ne: false },
-    })
-      .select("email")
-      .lean();
+    const [users] = await pool.query<RowDataPacket[]>(
+      `SELECT user_email AS email
+       FROM users
+       WHERE is_verified = 1 AND price_alert_enabled = 1`,
+    );
 
     console.log(`📬 Sending digest to ${users.length} users...`);
 
@@ -80,11 +49,13 @@ export const weeklyDigestWorker = new Worker(
     const BATCH = 50;
     for (let i = 0; i < users.length; i += BATCH) {
       await Promise.all(
-        users.slice(i, i + BATCH).map((u: any) =>
-          sendWeeklyDigestEmail(u.email, deals).catch((e) =>
-            console.error(`📬 Failed digest for ${u.email}:`, e.message),
+        users
+          .slice(i, i + BATCH)
+          .map((u: any) =>
+            sendWeeklyDigestEmail(u.email, deals as any).catch((e) =>
+              console.error(`📬 Failed digest for ${u.email}:`, e.message),
+            ),
           ),
-        ),
       );
     }
 

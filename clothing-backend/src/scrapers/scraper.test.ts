@@ -230,17 +230,34 @@ describe("shuffleArray", () => {
 
 // vi.mock is hoisted to the top of the file by vitest automatically.
 // The path must exactly match what runScraperPipeline.ts imports.
-vi.mock("../models/Product", () => ({
-  ProductModel: {
-    find: vi.fn(),
-    findOne: vi.fn().mockResolvedValue(null),
-    findOneAndUpdate: vi.fn().mockResolvedValue({}),
+const { query, conn } = vi.hoisted(() => ({
+  query: vi.fn(),
+  conn: {
+    beginTransaction: vi.fn(),
+    query: vi.fn(),
+    commit: vi.fn(),
+    rollback: vi.fn(),
+    release: vi.fn(),
   },
 }));
+vi.mock("../db", () => ({
+  pool: { query, getConnection: vi.fn(async () => conn) },
+}));
 
-// Import the pipeline and the mock at module level so vi.mocked() works
+// Answers the pipeline's setup queries; `known` are products already stored
+function mockDb(known: any[] = []) {
+  query.mockImplementation(async (sql: string) => {
+    if (sql.includes("FROM products p")) return [known];
+    if (sql.includes("FROM brands")) return [[{ brand_id: 1 }]];
+    if (sql.includes("FROM departments"))
+      return [[{ department_id: 1, department_name: "WOMAN" }]];
+    if (sql.includes("INSERT INTO categories")) return [{ insertId: 1 }];
+    return [[]];
+  });
+  conn.query.mockResolvedValue([{ insertId: 1 }]);
+}
+
 import { runScraperPipeline } from "./runScraperPipeline";
-import { ProductModel } from "../models/Product";
 
 function makePage(overrides: Partial<Record<string, any>> = {}) {
   const page: any = {
@@ -278,14 +295,7 @@ describe("runScraperPipeline", () => {
       userAgent: vi.fn().mockResolvedValue("HeadlessChrome/120"),
     };
 
-    // Default: product not found (lean returns null)
-    vi.mocked(ProductModel.find).mockReturnValue({
-      lean: vi.fn().mockResolvedValue([]),
-    } as any);
-    vi.mocked(ProductModel.findOne).mockReturnValue({
-      lean: vi.fn().mockResolvedValue(null),
-    } as any);
-    vi.mocked(ProductModel.findOneAndUpdate).mockResolvedValue({} as any);
+    mockDb();
   });
 
   afterEach(() => {
@@ -371,18 +381,23 @@ describe("runScraperPipeline", () => {
     expect(result.newItems).toBe(1);
     expect(result.updatedItems).toBe(0);
     expect(result.errorCount).toBe(0);
+    expect(conn.commit).toHaveBeenCalledTimes(1);
+
+    // Each image row must match the columns in the INSERT
+    const imageInsert = conn.query.mock.calls.find(([sql]) =>
+      sql.includes("INSERT INTO images"),
+    )!;
+    expect(imageInsert[1][0]).toEqual([[1, "https://example.com/image.jpg"]]);
   });
 
   it("increments updatedItems when product already exists in DB with same price", async () => {
-    vi.mocked(ProductModel.find).mockReturnValue({
-      lean: vi.fn().mockResolvedValue([
-        {
-          link: "https://www.zara.com/tr/en/shirt-p123.html",
-          price: 999,
-          sizes: [],
-        },
-      ]),
-    } as any);
+    mockDb([
+      {
+        product_link: "https://www.zara.com/tr/en/shirt-p123.html",
+        product_price: 999,
+        sizes: null,
+      },
+    ]);
 
     const fakeProduct = {
       id: "abc123",

@@ -4,112 +4,54 @@ import {
   AlertQueuePayload,
   CheckPriceDropsJobData,
 } from "./queues";
-import { ProductModel } from "../models/Product";
-import { UserModel } from "../models/User";
+import { pool } from "../db";
+import { RowDataPacket } from "mysql2";
 import { sendPriceAlertEmail } from "../utils/sendEmail";
 
-// ─── Types ────────────────────────────────────────────────────────────────────
-interface DroppedProduct {
-  id: string;
-  name: string;
-  link: string;
-  currency: string;
-  lastTwo: { price: number; date: Date }[];
-}
-
-// ─── Sub-Processor: DB Check & Fan-out ────────────────────────────────────────
 async function processPriceAlerts(
   job: Job<CheckPriceDropsJobData>,
 ): Promise<{ alertsSent: number; failed: number }> {
   const { brandName } = job.data;
   console.log(`🔔 [PriceAlertWorker] Processing drops for ${brandName}...`);
 
-  // Step 1: Find drops via Aggregation
-  const droppedProducts: DroppedProduct[] = await ProductModel.aggregate([
-    {
-      $match: {
-        brand: brandName,
-        "priceHistory.1": { $exists: true },
-      },
-    },
-    {
-      $addFields: {
-        lastTwo: { $slice: ["$priceHistory", -2] },
-      },
-    },
-    {
-      $match: {
-        $expr: {
-          $lt: [
-            { $arrayElemAt: ["$lastTwo.price", 1] },
-            { $arrayElemAt: ["$lastTwo.price", 0] },
-          ],
-        },
-      },
-    },
-    {
-      $project: {
-        _id: 0,
-        id: 1,
-        name: 1,
-        link: 1,
-        currency: 1,
-        lastTwo: 1,
-      },
-    },
-  ]);
+  const [drops] = await pool.query<RowDataPacket[]>(
+    `SELECT 
+       u.user_email, p.product_id, p.product_name, p.product_link, p.currency,
+       p.product_price AS new_price, w.tracked_price AS old_price
+     FROM watchlists w
+     JOIN users u ON w.user_id = u.user_id
+     JOIN products p ON w.product_id = p.product_id
+     JOIN brands b ON p.brand_id = b.brand_id
+     WHERE b.brand_name = ?
+       AND u.price_alert_enabled = 1
+       AND p.product_price < w.tracked_price`,
+    [brandName],
+  );
 
-  if (droppedProducts.length === 0) {
-    console.log(`ℹ️  [PriceAlertWorker] No drops for ${brandName} this run.`);
+  if (drops.length === 0) {
+    console.log(`ℹ️  [PriceAlertWorker] No price drops for ${brandName}.`);
     return { alertsSent: 0, failed: 0 };
   }
 
   console.log(
-    `📉 [PriceAlertWorker] ${droppedProducts.length} product(s) dropped for ${brandName}.`,
+    `📉 [PriceAlertWorker] ${drops.length} price drop alert(s) to send for ${brandName}.`,
   );
 
-  // Step 2: Find tracking users
-  const droppedIds = droppedProducts.map((p) => p.id);
-  const affectedUsers = await UserModel.find(
-    { "watchlist.productId": { $in: droppedIds } },
-    { email: 1, watchlist: 1 },
-  ).lean();
-
-  if (affectedUsers.length === 0) {
-    console.log(
-      `ℹ️  [PriceAlertWorker] No users tracking dropped ${brandName} products.`,
+  const emailTasks = drops.map((drop) => async () => {
+    await sendPriceAlertEmail(
+      drop.user_email,
+      drop.product_name,
+      drop.product_link,
+      Number(drop.old_price),
+      Number(drop.new_price),
+      drop.currency,
     );
-    return { alertsSent: 0, failed: 0 };
-  }
 
-  // Step 3: Lookup Map
-  const productMap = new Map<string, DroppedProduct>(
-    droppedProducts.map((p) => [p.id, p]),
-  );
-
-  // Step 4: Batch Process Emails
-  const emailTasks: (() => Promise<void>)[] = [];
-
-  for (const user of affectedUsers) {
-    for (const watchlistItem of user.watchlist) {
-      const product = productMap.get(watchlistItem.productId);
-      if (!product) continue;
-
-      const oldPrice = product.lastTwo[0].price;
-      const newPrice = product.lastTwo[1].price;
-
-      emailTasks.push(() =>
-        sendPriceAlertEmail(
-          user.email,
-          product.name,
-          product.link,
-          oldPrice,
-          newPrice,
-          product.currency,
-        ),
-      );
-    }
-  }
+    await pool.query(
+      `UPDATE watchlists SET tracked_price = ? WHERE user_id = (SELECT user_id FROM users WHERE user_email = ?) AND product_id = ?`,
+      [drop.new_price, drop.user_email, drop.product_id],
+    );
+  });
 
   let sent = 0;
   let failed = 0;

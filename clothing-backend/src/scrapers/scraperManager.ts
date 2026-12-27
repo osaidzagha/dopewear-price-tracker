@@ -18,8 +18,8 @@ import {
   getMassimoProductLinks,
   scrapeMassimoProductData,
 } from "./brands/massimoDutti";
-import { ScraperRunModel } from "../models/ScraperRun";
-import { ProductModel } from "../models/Product";
+import { pool } from "../db";
+import { ResultSetHeader, RowDataPacket } from "mysql2";
 import { priceAlertQueue } from "../queues/queues";
 
 puppeteer.use(StealthPlugin());
@@ -84,30 +84,14 @@ export const cleanupStaleRuns = async (): Promise<void> => {
   console.log("🧹 Cleaning up stale scraper runs...");
 
   // Mark any run that was mid-flight when the server restarted
-  await ScraperRunModel.updateMany(
-    { status: "running" },
-    { status: "error", completedAt: new Date() },
+  await pool.query<ResultSetHeader>(
+    `UPDATE scraper_runs SET status = 'error', completed_at = NOW() WHERE status = 'running'`,
   );
-
-  // Mark products not seen in 10 days as unavailable (ghost detection).
-  // 10-day threshold gives a 3-day buffer over the 7-day staleness TTL,
-  // so a product must be missed on multiple consecutive runs before being ghosted.
-  const tenDaysAgo = new Date(Date.now() - 10 * 86400000);
-  const ghostResult = await ProductModel.updateMany(
-    { lastSeenAt: { $lt: tenDaysAgo }, available: { $ne: false } },
-    { $set: { available: false } },
-  );
-  if (ghostResult.modifiedCount > 0) {
-    console.log(
-      `👻 Marked ${ghostResult.modifiedCount} ghost products as unavailable.`,
-    );
-  }
 
   await priceAlertQueue.drain();
   await priceAlertQueue.obliterate({ force: true });
   console.log("✅ Queue flushed and stale runs marked as error.");
 };
-
 // ─── Stop Engine ──────────────────────────────────────────────────────────────
 export const stopScraper = async (brandSlug: string): Promise<boolean> => {
   const browser = activeBrowsers.get(brandSlug);
@@ -163,20 +147,28 @@ export const triggerScraper = async (
 
     const durationMs = Date.now() - startedAt;
 
-    await ScraperRunModel.findByIdAndUpdate(runDocId, {
-      status: "success",
-      newItems: result.newItems,
-      updatedItems: result.updatedItems,
-      errorCount: result.errorCount,
-      durationMs,
-      completedAt: new Date(),
-    });
+    await pool.query<ResultSetHeader>(
+      `UPDATE scraper_runs
+       SET status = 'success',
+           new_items = ?,
+           updated_items = ?,
+           error_count = ?,
+           duration_ms = ?,
+           completed_at = NOW()
+       WHERE run_id = ?`,
+      [
+        result.newItems,
+        result.updatedItems,
+        result.errorCount,
+        durationMs,
+        runDocId,
+      ],
+    );
 
     console.log(
       `✅ ${brandSlug} complete — ${result.newItems} new, ${result.updatedItems} updated, ${result.errorCount} errors.`,
     );
 
-    // Wrap in try/catch so a dead Redis doesn't fail an otherwise successful scrape
     try {
       await priceAlertQueue.add(
         "check-price-drops",
@@ -192,11 +184,14 @@ export const triggerScraper = async (
     }
   } catch (err) {
     console.error(`❌ ${brandSlug} failed:`, err);
-    await ScraperRunModel.findByIdAndUpdate(runDocId, {
-      status: "error",
-      durationMs: Date.now() - startedAt,
-      completedAt: new Date(),
-    });
+    await pool.query<ResultSetHeader>(
+      `UPDATE scraper_runs
+       SET status = 'error',
+           duration_ms = ?,
+           completed_at = NOW()
+       WHERE run_id = ?`,
+      [Date.now() - startedAt, runDocId],
+    );
   } finally {
     if (browser) {
       await browser.close().catch(() => {});
@@ -205,24 +200,29 @@ export const triggerScraper = async (
   }
 };
 
-// ─── Sequential Fallback ──────────────────────────────────────────────────────
-// Used by scheduler.ts for server-side cron.
-// GitHub Actions uses the matrix (parallel), but this stays
-// for local runs and Render's internal scheduler.
 export const runAllScrapers = async (testMode = false): Promise<void> => {
   console.log("🚀 MASTER CRON: Starting all scrapers sequentially...");
 
   for (const slug of Object.keys(BRAND_JOBS)) {
     const job = BRAND_JOBS[slug];
 
-    const runDoc = await ScraperRunModel.create({
-      brand: job.brandName,
-      status: "running",
-      startedAt: new Date(),
-    });
+    const [brandRows] = await pool.query<RowDataPacket[]>(
+      `SELECT brand_id FROM brands WHERE brand_name = ?`,
+      [job.brandName],
+    );
+    const brandId = brandRows[0]?.brand_id;
+    if (!brandId) {
+      console.error(`Brand not found for ${job.brandName}`);
+      continue;
+    }
+
+    const [runResult] = await pool.query<ResultSetHeader>(
+      `INSERT INTO scraper_runs (brand_id, status, started_at) VALUES (?, 'running', NOW())`,
+      [brandId],
+    );
 
     console.log(`\n⏳ CRON: Starting ${slug}...`);
-    await triggerScraper(slug, runDoc._id.toString(), testMode);
+    await triggerScraper(slug, runResult.insertId.toString(), testMode);
   }
 
   console.log("\n✅ MASTER CRON: All scraper jobs complete.");
