@@ -2,62 +2,173 @@ import { Request, Response } from "express";
 import { pool } from "../db";
 import { RowDataPacket, ResultSetHeader } from "mysql2";
 
+// ─── Shared helpers ───────────────────────────────────────────────────────────
+const splitParam = (value: unknown): string[] =>
+  typeof value === "string"
+    ? value
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean)
+    : [];
+
+// Escape LIKE wildcards so a search for "50%" is treated as plain text
+const likeTerm = (word: string) => `%${word.replace(/[\\%_]/g, "\\$&")}%`;
+
+// The frontend reads product.images as an array. Loading them in one extra
+// query keeps the main query free of row-multiplying joins.
+const attachImages = async <T extends RowDataPacket>(
+  products: T[],
+): Promise<T[]> => {
+  if (products.length === 0) return products;
+  const [imageRows] = await pool.query<RowDataPacket[]>(
+    "SELECT product_id, image_url FROM images WHERE product_id IN (?) ORDER BY image_id",
+    [products.map((p) => p.id)],
+  );
+  const byProduct = new Map<number, string[]>();
+  for (const row of imageRows) {
+    const list = byProduct.get(row.product_id) ?? [];
+    list.push(row.image_url);
+    byProduct.set(row.product_id, list);
+  }
+  for (const product of products) {
+    (product as any).images = byProduct.get(product.id) ?? [];
+  }
+  return products;
+};
+
+const buildProductFilter = (query: Request["query"]) => {
+  const conditions: string[] = [];
+  const params: any[] = [];
+
+  if (query.hideOOS === "true") conditions.push("p.available = 1");
+
+  const brands = splitParam(query.brand);
+  if (brands.length) {
+    conditions.push("b.brand_name IN (?)");
+    params.push(brands);
+  }
+
+  const departments = splitParam(query.departments);
+  if (departments.length) {
+    conditions.push("d.department_name IN (?)");
+    params.push(departments);
+  }
+
+  const maxPrice = Number(query.maxPrice);
+  if (query.maxPrice && Number.isFinite(maxPrice)) {
+    conditions.push("p.product_price <= ?");
+    params.push(maxPrice);
+  }
+
+  if (query.onSale === "true") {
+    conditions.push("p.original_price > p.product_price");
+  }
+
+  const sizes = splitParam(query.sizes);
+  if (sizes.length) {
+    conditions.push(
+      "EXISTS (SELECT 1 FROM sizes s WHERE s.product_id = p.product_id AND s.size_label IN (?))",
+    );
+    params.push(sizes);
+  }
+
+  const colors = splitParam(query.colors);
+  if (colors.length) {
+    conditions.push("p.product_color IN (?)");
+    params.push(colors);
+  }
+
+  if (query.hasVideo === "true") {
+    conditions.push(
+      "EXISTS (SELECT 1 FROM videos v WHERE v.product_id = p.product_id)",
+    );
+  }
+
+  // Every word must appear in at least one searchable column
+  const search = String(query.search || query.q || "").trim();
+  for (const word of search.split(/\s+/).filter(Boolean)) {
+    conditions.push(
+      "(p.product_name LIKE ? OR b.brand_name LIKE ? OR p.product_color LIKE ? OR c.category_name LIKE ?)",
+    );
+    const term = likeTerm(word);
+    params.push(term, term, term, term);
+  }
+
+  return { where: conditions.length ? conditions.join(" AND ") : "1 = 1", params };
+};
+
+const PRODUCT_FROM = `
+  FROM products p
+  JOIN brands b ON p.brand_id = b.brand_id
+  JOIN departments d ON p.department_id = d.department_id
+  LEFT JOIN categories c ON p.category_id = c.category_id`;
+
+// User input never reaches ORDER BY directly, only a key into this map
+const SORT_SQL: Record<string, string> = {
+  newest: "p.created_at DESC",
+  lowest: "p.product_price ASC",
+  highest: "p.product_price DESC",
+  discount:
+    "CASE WHEN p.original_price > p.product_price THEN (p.original_price - p.product_price) / p.original_price ELSE 0 END DESC",
+  trending:
+    "(SELECT COUNT(DISTINCT ph.price_value) FROM price_history ph WHERE ph.product_id = p.product_id) DESC, p.updated_at DESC",
+};
+
 // ─── GET /api/products ────────────────────────────────────────────────────────
 export const getProducts = async (req: Request, res: Response) => {
   try {
-    const page = Number(req.query.page) || 1;
-    const limit = Math.min(Number(req.query.limit) || 20, 50);
+    const page = Math.max(Number(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 50);
     const offset = (page - 1) * limit;
+    const orderBy = SORT_SQL[String(req.query.sort)] ?? SORT_SQL.newest;
+    const { where, params } = buildProductFilter(req.query);
 
-    const conditions: string[] = ["p.available = 1"];
-    const params: any[] = [];
+    const [[countRows], [productRows], [sizeRows], [colorRows]] =
+      await Promise.all([
+        pool.query<RowDataPacket[]>(
+          `SELECT COUNT(*) AS total ${PRODUCT_FROM} WHERE ${where}`,
+          params,
+        ),
+        pool.query<RowDataPacket[]>(
+          `SELECT p.product_id AS id, p.brand_ext_id, p.product_name AS name,
+                  p.product_price AS price, p.original_price AS originalPrice,
+                  p.currency, p.product_link AS link, p.product_color AS color,
+                  p.available, b.brand_name AS brand,
+                  d.department_name AS department, c.category_name AS category
+           ${PRODUCT_FROM}
+           WHERE ${where}
+           ORDER BY ${orderBy}, p.product_id DESC
+           LIMIT ? OFFSET ?`,
+          [...params, limit, offset],
+        ),
+        pool.query<RowDataPacket[]>(
+          `SELECT DISTINCT sz.size_label AS size
+           ${PRODUCT_FROM}
+           JOIN sizes sz ON sz.product_id = p.product_id
+           WHERE ${where} AND sz.size_label <> ''
+           ORDER BY size`,
+          params,
+        ),
+        pool.query<RowDataPacket[]>(
+          `SELECT p.product_color AS color, COUNT(*) AS total
+           ${PRODUCT_FROM}
+           WHERE ${where} AND p.product_color REGEXP '[a-zA-Z]'
+             AND p.product_color <> 'Default'
+           GROUP BY p.product_color
+           ORDER BY total DESC
+           LIMIT 50`,
+          params,
+        ),
+      ]);
 
-    if (req.query.brand) {
-      conditions.push("b.brand_name = ?");
-      params.push(req.query.brand);
-    }
-
-    if (req.query.maxPrice) {
-      conditions.push("p.product_price <= ?");
-      params.push(Number(req.query.maxPrice));
-    }
-
-    if (req.query.departments) {
-      conditions.push("d.department_name = ?");
-      params.push(req.query.departments);
-    }
-
-    if (req.query.onSale === "true") {
-      conditions.push("p.original_price > p.product_price");
-    }
-
-    const WHERE = conditions.join(" AND ");
-    const [countRows] = await pool.query<RowDataPacket[]>(
-      `SELECT COUNT(DISTINCT p.product_id) AS total
-   FROM products p
-   JOIN brands b ON p.brand_id = b.brand_id
-   JOIN departments d ON p.department_id = d.department_id
-   WHERE ${WHERE}`,
-      [...params],
-    );
     const total = Number(countRows[0]?.total || 0);
-
-    const [productRows] = await pool.query<RowDataPacket[]>(
-      `SELECT p.product_id AS id, p.brand_ext_id, p.product_name AS name, p.product_price AS price, p.original_price AS originalPrice,p.currency,
-       p.product_link AS link, p.product_color AS color, p.available, b.brand_name AS brand, d.department_name AS department, MIN(i.image_url)
-        AS primary_image,JSON_ARRAYAGG(i.image_url) AS images FROM products p JOIN brands b ON p.brand_id = b.brand_id JOIN departments d
-         ON p.department_id = d.department_id LEFT JOIN images i ON p.product_id = i.product_id 
-         LEFT JOIN sizes s ON p.product_id = s.product_id LEFT JOIN videos v ON p.product_id = v.product_id 
-         WHERE ${WHERE} GROUP BY p.product_id ORDER BY p.updated_at DESC LIMIT ? OFFSET ?`,
-      [...params, limit, offset],
-    );
     return res.status(200).json({
-      products: productRows,
+      products: await attachImages(productRows),
       totalCount: total,
       totalPages: Math.ceil(total / limit),
       currentPage: page,
-      availableSizes: [],
-      availableColors: [],
+      availableSizes: sizeRows.map((r) => r.size),
+      availableColors: colorRows.map((r) => r.color),
     });
   } catch (error) {
     console.error("Error fetching products:", error);
@@ -90,7 +201,7 @@ WHERE p.product_id = ?`,
       "SELECT * FROM videos v LEFT JOIN products p ON v.product_id = p.product_id WHERE v.product_id = ?",
       [req.params.id],
     );
-    product.videos = videosRows;
+    product.videos = videosRows.map((r) => r.video_url);
 
     const [priceHistoryRows] = await pool.query<RowDataPacket[]>(
       "SELECT * FROM price_history LEFT JOIN products p ON price_history.product_id = p.product_id WHERE price_history.product_id = ? ORDER BY price_history.recorded_at ASC",
@@ -140,8 +251,8 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
     const conditions: string[] = ["p.available = 1"];
     const params: any[] = [];
     if (req.query.departments) {
-      conditions.push("d.department_name = ?");
-      params.push(req.query.departments);
+      conditions.push("d.department_name IN (?)");
+      params.push(splitParam(req.query.departments));
     }
     const WHERE = conditions.join(" AND ");
     const baseSelect = `
@@ -202,6 +313,9 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
           [...params],
         ),
       ]);
+    await Promise.all(
+      [onSaleRows, newInRows, withVideoRows, campaignHeroRows].map(attachImages),
+    );
     return res.status(200).json({
       onSale: onSaleRows,
       newIn: newInRows,
@@ -240,7 +354,7 @@ export const getCategories = async (req: Request, res: Response) => {
     const [categoriesRows] = await pool.query<RowDataPacket[]>(
       "SELECT DISTINCT category_name FROM categories",
     );
-    return res.status(200).json(categoriesRows);
+    return res.status(200).json(categoriesRows.map((r) => r.category_name));
   } catch (error) {
     console.error("Error fetching categories:", error);
     return res.status(500).json({ message: "Server Error" });
@@ -307,7 +421,7 @@ FROM products p  JOIN brands b ON p.brand_id = b.brand_id JOIN departments d ON 
   GROUP BY p.product_id LIMIT 4`,
       [product.department_id, product.category_id, id],
     );
-    const relatedProducts = relatedRows;
+    const relatedProducts = await attachImages(relatedRows);
     return res.status(200).json(relatedProducts);
   } catch (error) {
     console.error("Error fetching related products:", error);
@@ -321,8 +435,8 @@ export const getTrendingProducts = async (req: Request, res: Response) => {
     const conditions: string[] = ["p.available = 1"];
     const params: any[] = [];
     if (req.query.departments) {
-      conditions.push("d.department_name = ?");
-      params.push(req.query.departments);
+      conditions.push("d.department_name IN (?)");
+      params.push(splitParam(req.query.departments));
     }
     const WHERE = conditions.join(" AND ");
     const [resultRows] = await pool.query<RowDataPacket[]>(
@@ -332,7 +446,7 @@ export const getTrendingProducts = async (req: Request, res: Response) => {
   WHERE ${WHERE} GROUP BY p.product_id ORDER BY (p.original_price - p.product_price) DESC, p.updated_at DESC LIMIT 12`,
       [...params],
     );
-    const results = resultRows;
+    const results = await attachImages(resultRows);
     return res.status(200).json(results);
   } catch (error) {
     console.error("Error fetching trending products:", error);

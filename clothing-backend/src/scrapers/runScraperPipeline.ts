@@ -640,14 +640,19 @@ export const runScraperPipeline = async (
             );
 
             if (product.images && product.images.length > 0) {
-              const imageRows = product.images.map((url, index) => [
-                productId,
-                url,
-                index,
-              ]);
+              const imageRows = product.images.map((url) => [productId, url]);
               await conn.query(
                 `INSERT INTO images (product_id, image_url) VALUES ?`,
                 [imageRows],
+              );
+            }
+            await conn.query(`DELETE FROM videos WHERE product_id = ?`, [
+              productId,
+            ]);
+            if (product.videos && product.videos.length > 0) {
+              await conn.query(
+                `INSERT INTO videos (product_id, video_url) VALUES ?`,
+                [product.videos.map((url) => [productId, url])],
               );
             }
             await conn.query(`DELETE FROM sizes WHERE product_id = ?`, [
