@@ -23,41 +23,17 @@ jobs:
         working-directory: clothing-backend
         env:
           PUPPETEER_SKIP_DOWNLOAD: "true"
-      - name: Find what drops connections
+      - name: Start the server on the new database and call it
         working-directory: clothing-backend
         run: |
-          cat > bursts.js <<'EOS'
-          const mysql = require("mysql2/promise"); const e = process.env;
-          const base = { host: e.MYSQL_HOST, port: 4000, user: e.MYSQL_USER, password: e.MYSQL_PASSWORD, database: "dopewear", ssl: { minVersion: "TLSv1.2" }, decimalNumbers: true, timezone: "Z" };
-          let crash = 0; process.on("uncaughtException", (x) => { crash++; });
-          const variants = {
-            plain: { o: { enableKeepAlive: true }, hook: false },
-            noReset: { o: { enableKeepAlive: true, resetOnRelease: false }, hook: false },
-            noResetHook: { o: { enableKeepAlive: true, resetOnRelease: false }, hook: true },
-            noResetHookIdle: { o: { enableKeepAlive: true, resetOnRelease: false, maxIdle: 2, idleTimeout: 60000 }, hook: true },
-            current: { o: { enableKeepAlive: true, maxIdle: 2, idleTimeout: 60000 }, hook: true },
-          };
-          const wait = (n) => new Promise((r) => setTimeout(r, n));
-          (async () => {
-            for (const [name, v] of Object.entries(variants)) {
-              const pool = mysql.createPool({ ...base, ...v.o }); let opened = 0, hung = 0, err = {}, n = 0, max = 0, maxc = 0; crash = 0; const where = [];
-              pool.on("connection", (c) => { opened++; c.__n = 0; if (v.hook) c.query("SET time_zone = '+00:00'"); });
-              for (let b = 0; b < 14; b++) {
-                await Promise.all(Array.from({ length: 12 }, async (_, i) => {
-                  const t0 = Date.now(); let c; try { c = await Promise.race([pool.getConnection(), wait(9000).then(() => { throw new Error("noconn"); })]); } catch (x) { err[x.message] = (err[x.message] || 0) + 1; where.push("burst" + b + ":connect"); return; } maxc = Math.max(maxc, Date.now() - t0); const raw = c.connection; raw.__n = (raw.__n || 0) + 1; const t = Date.now();
-                  const big = i % 2 ? "SELECT product_id, product_name, product_link FROM products ORDER BY created_at DESC LIMIT 200" : "SELECT COUNT(*) FROM images WHERE product_id > " + i * 50;
-                  try { await Promise.race([c.query(big), wait(6000).then(() => { throw new Error("hung"); })]); n++; max = Math.max(max, Date.now() - t); c.release(); }
-                  catch (x) { if (x.message === "hung") { hung++; where.push("burst" + b + ":use" + raw.__n + (i % 2 ? "big" : "small")); } else err[x.message] = (err[x.message] || 0) + 1; c.destroy(); }
-                }));
-                await wait(b % 3 === 0 ? 2500 : 300);
-              }
-              console.log("VARIANT", name, JSON.stringify({ ok: n, hung, opened, max, maxc, crash, err, where: where.slice(0, 12) }));
-              pool.end().catch(() => {});
-            }
-            process.exit(0);
-          })();
-          EOS
-          node bursts.js
+          export JWT_SECRET=test PORT=8099 GOOGLE_CLIENT_ID=x GOOGLE_CLIENT_SECRET=x API_URL=http://localhost:8099 CLIENT_URL=http://localhost REDIS_URL=redis://localhost:6379
+          npx tsc
+          node dist/server.js > server.log 2>&1 &
+          sleep 12
+          for round in 1 2 3 4 5 6 7 8; do for u in "/" "/api/products?page=1&limit=3" "/api/products?search=dress&limit=2" "/api/products?department=WOMAN&brand=Zara&sort=price_asc&limit=2" "/api/products/featured" "/api/products/trending" "/api/products/categories?department=WOMAN" "/api/products/suggestions?q=jeans" "/api/products/27017787" "/api/products/27017787/related" "/api/admin/dashboard" "/api/products?available=false&limit=1"; do
+            printf 'CALL %s ' "$u"; curl -s -m 40 -o out.json -w '%{http_code} %{time_total}s %{size_download}b ' "http://localhost:8099$u"; head -c 60 out.json; echo
+          done; done
+          echo "--- log"; grep -v -i redis server.log | head -40
         env:
           MYSQL_HOST: ${{ vars.MYSQL_HOST }}
           MYSQL_PORT: "4000"
@@ -66,3 +42,7 @@ jobs:
           MYSQL_SSL: "true"
           # The secret holds the database password
           MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
