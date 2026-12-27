@@ -23,14 +23,30 @@ jobs:
         working-directory: clothing-backend
         env:
           PUPPETEER_SKIP_DOWNLOAD: "true"
-      - run: npx tsx db/copyFromMongo.ts
+      - name: Count why records were left out
         working-directory: clothing-backend
         env:
           MONGO_URI: ${{ secrets.MONGO_URI }}
-          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
-          MYSQL_PORT: "4000"
-          MYSQL_USER: ${{ vars.MYSQL_USER }}
-          MYSQL_DATABASE: dopewear
-          MYSQL_SSL: "true"
-          # The secret holds the database password
-          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
+        run: |
+          cat > check.js <<'EOS'
+          const { MongoClient } = require("mongodb");
+          (async () => {
+            const m = new MongoClient(process.env.MONGO_URI); await m.connect(); const db = m.db();
+            const P = db.collection("products"); const by = {}; const samples = {};
+            const live = {};
+            for await (const p of P.find({}, { projection: { brand: 1, department: 1, price: 1, name: 1, link: 1, id: 1, images: { $slice: 1 }, available: 1, createdAt: 1, timestamp: 1, category: 1, originalPrice: 1, lastSeenAt: 1 } })) {
+              const why = [];
+              if (!["zara","massimo dutti","bershka","pull&bear"].includes(String(p.brand ?? "").toLowerCase())) why.push("brand=" + p.brand);
+              if (!/\b(woman|women|womens|man|men|mens)\b/i.test(String(p.department ?? ""))) why.push("department=" + p.department);
+              if (typeof p.price !== "number") why.push("price:" + (p.price === null ? "null" : typeof p.price));
+              if (!p.name) why.push("name"); if (!p.link) why.push("link");
+              const k = p.brand + " | " + (why.join(", ") || "ok"); by[k] = (by[k] || 0) + 1;
+              if (why.length && !samples[k]) samples[k] = JSON.stringify(p).slice(0, 500);
+            }
+            console.log(JSON.stringify(by, null, 1)); console.log(JSON.stringify(samples, null, 1));
+            console.log("runs", JSON.stringify(await db.collection("scraperruns").aggregate([{ $group: { _id: { brand: "$brand", status: "$status" }, n: { $sum: 1 }, last: { $max: "$startedAt" } } }]).toArray()));
+            console.log("watch", JSON.stringify(await db.collection("users").aggregate([{ $project: { n: { $size: { $ifNull: ["$watchlist", []] } } } }, { $group: { _id: null, n: { $sum: "$n" } } }]).toArray()));
+            await m.close();
+          })().catch((e) => { console.error(e.message); process.exit(1); });
+          EOS
+          node check.js
