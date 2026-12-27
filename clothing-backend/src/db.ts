@@ -8,4 +8,6 @@ export const pool = mysql.createPool({
   database: env.MYSQL_DATABASE,
   // Return DECIMAL prices as numbers, as the frontend expects
   decimalNumbers: true,
+  // Store and read timestamps as UTC wherever the code runs
+  timezone: "Z",
 });

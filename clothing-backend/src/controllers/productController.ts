@@ -36,6 +36,26 @@ const attachImages = async <T extends RowDataPacket>(
   return products;
 };
 
+// Homepage category tiles: one recent product per category pattern
+const TILE_PATTERNS: Record<string, string> = {
+  coats: "coat|overcoat|trench|parka|peacoat",
+  jackets: "jacket|bomber|puffer|windbreaker|anorak",
+  suits: "suit|blazer|tuxedo|waistcoat|sportcoat",
+  tops: "shirt|blouse|tee|t-shirt|camisole|tank|polo|overshirt",
+  knitwear: "knit|sweater|jumper|cardigan|pullover",
+  jeans: "jean|denim",
+  trousers: "trouser|chino|slacks|cargo",
+  shorts: "short|bermuda",
+  dresses: "dress|gown",
+  skirts: "skirt|skort",
+  activewear: "activewear|legging|tracksuit|gym|training|sport",
+  jumpsuits: "jumpsuit|playsuit|romper|overall",
+  shoes: "shoe|boot|sneaker|loafer|sandal|trainer",
+  bags: "bag|tote|clutch|backpack|crossbody|handbag",
+  accessories: "belt|scarf|hat|cap|beanie|glove|sunglasses|wallet",
+  jewelry: "jewelry|jewellery|necklace|earring|ring|bracelet|brooch",
+};
+
 const buildProductFilter = (query: Request["query"]) => {
   const conditions: string[] = [];
   const params: any[] = [];
@@ -179,13 +199,23 @@ export const getProducts = async (req: Request, res: Response) => {
 // ─── GET /api/products/:id ────────────────────────────────────────────────────
 export const getProductById = async (req: Request, res: Response) => {
   try {
+    const numericId = /^\d+$/.test(String(req.params.id))
+      ? Number(req.params.id)
+      : 0;
     const [productRows] = await pool.query<RowDataPacket[]>(
       `SELECT p.product_id AS id,p.product_id,p.brand_ext_id,p.product_name AS name,p.product_price AS price,
-p.original_price AS originalPrice,p.currency,p.product_link AS link,p.product_color AS color,p.available,b.brand_name AS brand
+p.original_price AS originalPrice,p.currency,p.product_link AS link,p.product_color AS color,p.available,b.brand_name AS brand,
+p.product_description AS description,p.product_composition AS composition,p.is_campaign_hero AS isCampaignHero,
+d.department_name AS department,c.category_name AS category
 FROM products p 
 LEFT JOIN brands b ON p.brand_id = b.brand_id 
-WHERE p.product_id = ?`,
-      [req.params.id],
+LEFT JOIN departments d ON p.department_id = d.department_id
+LEFT JOIN categories c ON p.category_id = c.category_id
+WHERE p.product_id = ? OR p.brand_ext_id = ?
+ORDER BY p.product_id = ? DESC
+LIMIT 1`,
+      // brand_ext_id keeps product links shared before the MySQL move working
+      [numericId, req.params.id, numericId],
     );
 
     const product = productRows[0];
@@ -194,24 +224,24 @@ WHERE p.product_id = ?`,
     }
     const [imagesRows] = await pool.query<RowDataPacket[]>(
       "SELECT * FROM images i LEFT JOIN products p ON i.product_id = p.product_id WHERE i.product_id = ?",
-      [req.params.id],
+      [product.product_id],
     );
     product.images = imagesRows;
     const [videosRows] = await pool.query<RowDataPacket[]>(
       "SELECT * FROM videos v LEFT JOIN products p ON v.product_id = p.product_id WHERE v.product_id = ?",
-      [req.params.id],
+      [product.product_id],
     );
     product.videos = videosRows.map((r) => r.video_url);
 
     const [priceHistoryRows] = await pool.query<RowDataPacket[]>(
       "SELECT * FROM price_history LEFT JOIN products p ON price_history.product_id = p.product_id WHERE price_history.product_id = ? ORDER BY price_history.recorded_at ASC",
-      [req.params.id],
+      [product.product_id],
     );
     product.priceHistory = priceHistoryRows;
 
     const [sizesRows] = await pool.query<RowDataPacket[]>(
       "SELECT * FROM sizes s LEFT JOIN products p ON s.product_id = p.product_id WHERE s.product_id = ?",
-      [req.params.id],
+      [product.product_id],
     );
     product.sizes = sizesRows;
     product.priceHistory = priceHistoryRows.map((r) => ({
@@ -313,6 +343,25 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
           [...params],
         ),
       ]);
+    const tileEntries = await Promise.all(
+      Object.entries(TILE_PATTERNS).map(async ([key, pattern]) => {
+        const [rows] = await pool.query<RowDataPacket[]>(
+          `SELECT p.product_id AS id, p.product_name AS name, p.product_price AS price,
+       p.original_price AS originalPrice, p.currency, p.product_link AS link,
+       b.brand_name AS brand, d.department_name AS department, c.category_name AS category
+       FROM products p
+       JOIN brands b ON p.brand_id = b.brand_id
+       JOIN departments d ON p.department_id = d.department_id
+       JOIN categories c ON p.category_id = c.category_id
+       WHERE ${WHERE} AND c.category_name REGEXP ?
+       AND EXISTS (SELECT 1 FROM images i WHERE i.product_id = p.product_id)
+       ORDER BY p.created_at DESC LIMIT 1`,
+          [...params, pattern],
+        );
+        await attachImages(rows);
+        return [key, rows[0] ?? null] as const;
+      }),
+    );
     await Promise.all(
       [onSaleRows, newInRows, withVideoRows, campaignHeroRows].map(attachImages),
     );
@@ -321,7 +370,7 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
       newIn: newInRows,
       withVideo: withVideoRows,
       campaignHeroes: campaignHeroRows,
-      categoryTiles: {},
+      categoryTiles: Object.fromEntries(tileEntries),
     });
   } catch (error) {
     console.error("Error fetching featured:", error);

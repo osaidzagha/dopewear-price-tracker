@@ -21,11 +21,6 @@ const DOW_TO_ABBR: Record<number, string> = {
 };
 const CHART_DAY_ORDER = [2, 3, 4, 5, 6, 7, 1] as const;
 
-const VIDEO_MATCH = {
-  "videos.0": { $exists: true, $nin: ["", null] },
-};
-
-const ON_SALE_MATCH = { $expr: { $gt: ["$originalPrice", "$price"] } };
 const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 // ─── Formatting helpers ───────────────────────────────────────────────────────
@@ -57,6 +52,12 @@ function formatLastRun(date: Date): string {
     : `${date.toLocaleDateString("en-GB")}, ${time}`;
 }
 
+const EVENT_BY_STATUS: Record<string, { event: string; type: string }> = {
+  running: { event: "Scrape in progress", type: "info" },
+  success: { event: "Scrape completed", type: "success" },
+  error: { event: "Scrape failed", type: "error" },
+};
+
 export const getDashboard = async (
   _req: Request,
   res: Response,
@@ -83,24 +84,63 @@ export const getDashboard = async (
     );
     const activeVideos = Number(activeVideosRows[0]?.active_videos || 0);
     const [brandBreakdownRows] = await pool.query<RowDataPacket[]>(
-      `SELECT b.brand_name , COUNT(p.product_id) AS count FROM products p JOIN brands b
+      `SELECT b.brand_name AS _id, COUNT(p.product_id) AS count FROM products p JOIN brands b
       ON p.brand_id = b.brand_id 
       WHERE p.available = 1
       GROUP BY b.brand_id
       ORDER BY count DESC`,
     );
-    const brandBreakdown = brandBreakdownRows;
     const [activityLogRows] = await pool.query<RowDataPacket[]>(
       `SELECT sr.*, b.brand_name 
       FROM scraper_runs sr 
       JOIN brands b ON
       sr.brand_id = b.brand_id
       ORDER BY sr.started_at DESC
-      LIMIT 50`,
+      LIMIT 20`,
     );
-    const activityLog = activityLogRows;
+    const activityLog = activityLogRows.map((run) => ({
+      time: formatTime(run.started_at),
+      brand: run.brand_name,
+      event: EVENT_BY_STATUS[run.status]?.event ?? run.status,
+      detail:
+        run.status === "running"
+          ? "Running…"
+          : `${run.new_items} new · ${run.updated_items} updated · ${run.error_count} errors`,
+      type: EVENT_BY_STATUS[run.status]?.type ?? "info",
+    }));
+
+    const [latestRuns] = await pool.query<RowDataPacket[]>(
+      `SELECT sr.*, b.brand_name
+      FROM scraper_runs sr
+      JOIN brands b ON sr.brand_id = b.brand_id
+      WHERE sr.run_id IN (SELECT MAX(run_id) FROM scraper_runs GROUP BY brand_id)`,
+    );
+    const latestByBrand = new Map(latestRuns.map((r) => [r.brand_name, r]));
+    const scraperStatus = knownBrandSlugs().map((slug) => {
+      const brand = brandNameForSlug(slug) || slug;
+      const run = latestByBrand.get(brand);
+      return {
+        brand,
+        status: !run || run.status === "success" ? "idle" : run.status,
+        lastRun: run ? formatLastRun(run.started_at) : "Never",
+        duration: formatDuration(run?.duration_ms ?? 0),
+        newItems: run?.new_items ?? 0,
+        updated: run?.updated_items ?? 0,
+      };
+    });
+
+    const [dropRows] = await pool.query<RowDataPacket[]>(
+      `SELECT DAYOFWEEK(created_at) AS dow, COUNT(*) AS drops
+      FROM products WHERE original_price > product_price
+      GROUP BY DAYOFWEEK(created_at)`,
+    );
+    const dropsByDow = new Map(dropRows.map((r) => [r.dow, Number(r.drops)]));
+    const priceDropData = CHART_DAY_ORDER.map((dow) => ({
+      day: DOW_TO_ABBR[dow],
+      drops: dropsByDow.get(dow) ?? 0,
+    }));
     const [videoProductsRows] = await pool.query<RowDataPacket[]>(
-      `SELECT p.product_id, p.product_name, b.brand_name, p.is_campaign_hero,
+      `SELECT p.product_id AS id, p.product_name AS name, b.brand_name AS brand, p.is_campaign_hero,
        MIN(i.image_url) AS primary_image,
        MIN(v.video_url) AS primary_video
        FROM products p 
@@ -109,8 +149,16 @@ export const getDashboard = async (
       LEFT JOIN images i ON p.product_id = i.product_id
       WHERE p.available = 1
       GROUP BY p.product_id
-      LIMIT 50`,
+      LIMIT 100`,
     );
+    const videoProducts = videoProductsRows.map((p) => ({
+      id: p.id,
+      name: p.name,
+      brand: p.brand,
+      images: p.primary_image ? [p.primary_image] : [],
+      videos: [p.primary_video],
+      isCampaignHero: Boolean(p.is_campaign_hero),
+    }));
     const salePercent =
       totalProducts > 0
         ? ((itemsOnSale / totalProducts) * 100).toFixed(1)
@@ -145,11 +193,11 @@ export const getDashboard = async (
 
     res.json({
       kpiData,
-      priceDropData: [],
-      scraperStatus: [],
+      priceDropData,
+      scraperStatus,
       brandBreakdown: brandBreakdownRows,
-      activityLog: activityLogRows,
-      videoProducts: videoProductsRows,
+      activityLog,
+      videoProducts,
     });
   } catch (err) {
     console.error("[AdminController] getDashboard error:", err);
