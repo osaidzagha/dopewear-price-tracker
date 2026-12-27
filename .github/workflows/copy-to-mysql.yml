@@ -13,23 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Check the MYSQL_URL format without printing it
-        env:
-          MYSQL_URL: ${{ secrets.MYSQL_URL }}
-        run: |
-          node -e '
-            const v = process.env.MYSQL_URL || "";
-            const yes = (name, ok) => console.log(name + ": " + (ok ? "yes" : "no"));
-            yes("empty", v.length === 0);
-            yes("starts with mysql://", /^mysql:\/\//.test(v));
-            yes("contains mysql://", v.includes("mysql://"));
-            yes("contains @", v.includes("@"));
-            yes("contains the host", v.includes("tidbcloud.com"));
-            yes("ends with /dopewear", v.trim().endsWith("/dopewear"));
-            yes("still has the password placeholder", /PASSWORD>/.test(v));
-            yes("has spaces, quotes or line breaks", /[\s"\x27]/.test(v));
-            try { new URL(v.trim()); } catch { console.log("::error::MYSQL_URL is not a valid address"); process.exit(1); }
-          '
       - uses: actions/checkout@v4
         with:
           ref: mysql-cutover
@@ -44,4 +27,10 @@ jobs:
         working-directory: clothing-backend
         env:
           MONGO_URI: ${{ secrets.MONGO_URI }}
-          MYSQL_URL: ${{ secrets.MYSQL_URL }}
+          MYSQL_HOST: ${{ vars.MYSQL_HOST }}
+          MYSQL_PORT: "4000"
+          MYSQL_USER: ${{ vars.MYSQL_USER }}
+          MYSQL_DATABASE: dopewear
+          MYSQL_SSL: "true"
+          # The secret holds the database password
+          MYSQL_PASSWORD: ${{ secrets.MYSQL_URL }}
