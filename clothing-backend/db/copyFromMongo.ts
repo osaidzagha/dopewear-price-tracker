@@ -35,7 +35,7 @@ const departmentOf = (raw: unknown): "MAN" | "WOMAN" | null => {
 // Early Mango products have no department, but their Turkish link names it
 const departmentFromLink = (link: unknown): "MAN" | "WOMAN" | null => {
   const l = String(link ?? "").toLowerCase();
-  if (/\/(kadin|kadın|woman|women)(\/|$)/.test(l)) return "WOMAN";
+  if (/\/(kadin|kadın|kad%c4%b1n|woman|women)(\/|$)/.test(l)) return "WOMAN";
   if (/\/(erkek|man|men)(\/|$)/.test(l)) return "MAN";
   return null;
 };
