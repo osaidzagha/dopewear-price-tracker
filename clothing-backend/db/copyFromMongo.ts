@@ -1,11 +1,13 @@
 /**
- * Copies the live MongoDB data into MySQL. MongoDB is only read, never changed.
+ * Creates the tables from db/schema.sql, then copies the live MongoDB data
+ * into MySQL. MongoDB is only read, never changed.
  *
- *   MONGO_URI=... MYSQL_HOST=... MYSQL_PORT=... MYSQL_USER=... MYSQL_PASSWORD=... MYSQL_DATABASE=... \
- *     npx tsx db/copyFromMongo.ts
+ *   MONGO_URI=... MYSQL_URL=mysql://user:password@host:port/database npx tsx db/copyFromMongo.ts
  *
- * Load db/schema.sql first. Stops if the products table already has rows.
+ * Stops if the products table already has rows.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 
 type Docs = AsyncIterable<any> | Iterable<any>;
@@ -29,6 +31,13 @@ const departmentOf = (raw: unknown): "MAN" | "WOMAN" | null => {
   if (/\b(man|men|mens|men's)\b/.test(d)) return "MAN";
   return null;
 };
+
+export async function loadSchema(pool: Pool) {
+  const sql = readFileSync(join(__dirname, "schema.sql"), "utf8").replace(/^--.*$/gm, "");
+  for (const statement of sql.split(";").map((x) => x.trim()).filter(Boolean)) {
+    await pool.query(statement);
+  }
+}
 
 export async function copyData(source: Source, pool: Pool) {
   const [existing] = await pool.query<RowDataPacket[]>("SELECT COUNT(*) AS n FROM products");
@@ -60,6 +69,57 @@ export async function copyData(source: Source, pool: Pool) {
     }
   };
 
+  // Rows go in batches: one round trip per table instead of several per product
+  const BATCH = 250;
+  type Pending = { ext: string; brandId: number; row: any[]; doc: any; created: Date };
+  let pending: Pending[] = [];
+
+  const flush = async () => {
+    if (!pending.length) return;
+    const batch = pending;
+    pending = [];
+    await inTransaction(async (c) => {
+      await c.query(
+        `INSERT INTO products (brand_ext_id, brand_id, department_id, category_id, product_name, product_price,
+         original_price, currency, product_link, product_color, product_description, product_composition,
+         is_campaign_hero, available, last_seen_at, created_at, updated_at) VALUES ?`,
+        [batch.map((b) => b.row)],
+      );
+      const [saved] = await c.query<RowDataPacket[]>(
+        "SELECT product_id, brand_id, brand_ext_id FROM products WHERE brand_ext_id IN (?)",
+        [batch.map((b) => b.ext)],
+      );
+      const ids = new Map(saved.map((r) => [`${r.brand_id}:${r.brand_ext_id}`, r.product_id]));
+      const images: any[][] = [];
+      const videos: any[][] = [];
+      const sizes: any[][] = [];
+      const history: any[][] = [];
+      for (const { ext, brandId, doc, created } of batch) {
+        const id = ids.get(`${brandId}:${ext}`);
+        if (!id) throw new Error(`Product ${ext} was not saved`);
+        productIds.set(ext, id);
+        for (const u of urls(doc.images)) images.push([id, u]);
+        for (const u of urls(doc.videos)) videos.push([id, u]);
+        for (const s of (doc.sizes ?? []).filter(Boolean)) sizes.push([id, cut(s, 100)]);
+        for (const h of doc.priceHistory ?? []) {
+          if (typeof h?.price === "number") history.push([id, h.price, h.date ?? created]);
+        }
+      }
+      const children: [string, string, any[][]][] = [
+        ["images", "image_url", images],
+        ["videos", "video_url", videos],
+        ["sizes", "size_label", sizes],
+        ["price_history", "price_value, recorded_at", history],
+      ];
+      for (const [table, columns, rows] of children) {
+        for (let i = 0; i < rows.length; i += 2000) {
+          await c.query(`INSERT INTO ${table} (product_id, ${columns}) VALUES ?`, [rows.slice(i, i + 2000)]);
+        }
+      }
+    });
+    report.products += batch.length;
+  };
+
   for await (const p of source.products) {
     const brandId = brands.get(String(p.brand ?? "").toLowerCase());
     const department = departmentOf(p.department);
@@ -76,46 +136,34 @@ export async function copyData(source: Source, pool: Pool) {
       categories.set(category.toLowerCase(), r.insertId);
     }
     const created = p.createdAt ?? p.timestamp ?? p._id?.getTimestamp?.() ?? new Date();
-    await inTransaction(async (c) => {
-      const [r] = await c.query<ResultSetHeader>("INSERT INTO products SET ?", {
-        brand_ext_id: String(p.id),
-        brand_id: brandId,
-        department_id: departments.get(department.toLowerCase()),
-        category_id: category ? categories.get(category.toLowerCase()) : null,
-        product_name: cut(p.name, 255),
-        product_price: p.price,
-        original_price: p.originalPrice ?? null,
-        currency: cut(p.currency, 3) ?? "TRY",
-        product_link: cut(p.link, 1000),
-        product_color: cut(p.color, 255),
-        product_description: p.description || null,
-        product_composition: p.composition || null,
-        is_campaign_hero: p.isCampaignHero ? 1 : 0,
-        available: p.available === false ? 0 : 1,
-        last_seen_at: p.lastSeenAt ?? null,
-        created_at: created,
-        updated_at: p.updatedAt ?? created,
-      });
-      const id = r.insertId;
-      const children: [string, string, any[][]][] = [
-        ["images", "image_url", urls(p.images).map((u) => [id, u])],
-        ["videos", "video_url", urls(p.videos).map((u) => [id, u])],
-        ["sizes", "size_label", (p.sizes ?? []).filter(Boolean).map((s: string) => [id, cut(s, 100)])],
-        [
-          "price_history",
-          "price_value, recorded_at",
-          (p.priceHistory ?? [])
-            .filter((h: any) => typeof h?.price === "number")
-            .map((h: any) => [id, h.price, h.date ?? created]),
-        ],
-      ];
-      for (const [table, columns, rows] of children) {
-        if (rows.length) await c.query(`INSERT INTO ${table} (product_id, ${columns}) VALUES ?`, [rows]);
-      }
-      productIds.set(String(p.id), id);
+    pending.push({
+      ext: String(p.id),
+      brandId,
+      doc: p,
+      created,
+      row: [
+        String(p.id),
+        brandId,
+        departments.get(department.toLowerCase()),
+        category ? categories.get(category.toLowerCase()) : null,
+        cut(p.name, 255),
+        p.price,
+        p.originalPrice ?? null,
+        cut(p.currency, 3) ?? "TRY",
+        cut(p.link, 1000),
+        cut(p.color, 255),
+        p.description || null,
+        p.composition || null,
+        p.isCampaignHero ? 1 : 0,
+        p.available === false ? 0 : 1,
+        p.lastSeenAt ?? null,
+        created,
+        p.updatedAt ?? created,
+      ],
     });
-    report.products++;
+    if (pending.length >= BATCH) await flush();
   }
+  await flush();
 
   for await (const u of source.users) {
     await inTransaction(async (c) => {
@@ -176,6 +224,7 @@ async function main() {
   const mongo = new MongoClient(process.env.MONGO_URI);
   try {
     await mongo.connect();
+    await loadSchema(pool);
     const db = mongo.db();
     const report = await copyData(
       {
@@ -186,6 +235,11 @@ async function main() {
       pool,
     );
     console.log({ ...report, skipped: report.skipped.length });
+    console.log("In MongoDB:", {
+      products: await db.collection("products").countDocuments(),
+      users: await db.collection("users").countDocuments(),
+      runs: await db.collection("scraperruns").countDocuments(),
+    });
     report.skipped.slice(0, 20).forEach((line) => console.log("skipped:", line));
   } finally {
     await mongo.close();

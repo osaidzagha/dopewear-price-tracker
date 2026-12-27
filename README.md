@@ -20,7 +20,7 @@ The API runs on a free Render instance, so the first request can take up to a mi
 | --- | --- |
 | Frontend | React 19, TypeScript, Redux Toolkit, Tailwind CSS, Recharts, Vite |
 | Backend | Node.js, Express 5, TypeScript, JWT, Passport (Google OAuth) |
-| Data | MongoDB with Mongoose, Redis |
+| Data | MySQL (mysql2, hand-written SQL), Redis |
 | Jobs | BullMQ workers, GitHub Actions |
 | Scraping | Puppeteer |
 | Hosting | Vercel (frontend), Render (API) |
@@ -43,13 +43,13 @@ flowchart LR
 
 The scheduled scrape is paused right now. The site keeps serving the last collected prices.
 
-## Moving from MongoDB to MySQL
+## Database
 
-The data layer is being rewritten from MongoDB documents to a relational MySQL schema, with a transaction around each product save. See the open pull request. The live site still runs on MongoDB until the data is moved.
+A relational MySQL schema: products, brands, departments, categories, images, sizes, price history, users, watchlists and scraper runs. Each product save runs in a transaction, so a failed scrape never leaves half a product. The schema is in `clothing-backend/db/schema.sql`.
 
 ## Run it locally
 
-You need Node 20, MongoDB and Redis.
+You need Node 20, MySQL 8 and Redis. Load `clothing-backend/db/schema.sql` into an empty database first.
 
 ```bash
 # API
@@ -66,7 +66,11 @@ npm run dev
 `clothing-backend/.env`
 
 ```
-MONGO_URI=
+MYSQL_HOST=localhost
+MYSQL_PORT=3306
+MYSQL_USER=
+MYSQL_PASSWORD=
+MYSQL_DATABASE=dopewear
 REDIS_URL=
 JWT_SECRET=
 CLIENT_URL=http://localhost:5173

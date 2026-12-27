@@ -1,13 +1,42 @@
-import mysql from "mysql2/promise";
+import mysql, { PoolOptions } from "mysql2/promise";
 import { env } from "process";
+
+// Hosted databases: one MYSQL_URL, always over verified TLS.
+// Local development: the separate MYSQL_* values.
+const connection = (): PoolOptions => {
+  if (!env.MYSQL_URL) {
+    return {
+      host: env.MYSQL_HOST,
+      port: Number(env.MYSQL_PORT) || 3306,
+      user: env.MYSQL_USER,
+      password: env.MYSQL_PASSWORD,
+      database: env.MYSQL_DATABASE,
+    };
+  }
+  const url = new URL(env.MYSQL_URL.trim());
+  return {
+    host: url.hostname,
+    port: Number(url.port) || 3306,
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database: decodeURIComponent(url.pathname.slice(1)),
+    ssl: { minVersion: "TLSv1.2" },
+  };
+};
+
 export const pool = mysql.createPool({
-  host: env.MYSQL_HOST,
-  port: Number(env.MYSQL_PORT),
-  user: env.MYSQL_USER,
-  password: env.MYSQL_PASSWORD,
-  database: env.MYSQL_DATABASE,
+  ...connection(),
   // Return DECIMAL prices as numbers, as the frontend expects
   decimalNumbers: true,
   // Store and read timestamps as UTC wherever the code runs
   timezone: "Z",
+  // Hosted databases drop idle connections
+  enableKeepAlive: true,
+  maxIdle: 2,
+  idleTimeout: 60000,
+});
+
+// NOW() and CURRENT_TIMESTAMP follow the session time zone, so pin it to UTC too
+pool.on("connection", (conn) => {
+  conn.query("SET time_zone = '+00:00'");
 });

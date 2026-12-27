@@ -63,11 +63,7 @@ jobs:
         if: inputs.brand == '' || inputs.brand == matrix.brand
         run: cd clothing-backend && node dist/scrapers/runNow.js ${{ matrix.brand }}
         env:
-          MYSQL_HOST: ${{ secrets.MYSQL_HOST }}
-          MYSQL_PORT: ${{ secrets.MYSQL_PORT }}
-          MYSQL_USER: ${{ secrets.MYSQL_USER }}
-          MYSQL_PASSWORD: ${{ secrets.MYSQL_PASSWORD }}
-          MYSQL_DATABASE: ${{ secrets.MYSQL_DATABASE }}
+          MYSQL_URL: ${{ secrets.MYSQL_URL }}
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_PASS: ${{ secrets.EMAIL_PASS }}

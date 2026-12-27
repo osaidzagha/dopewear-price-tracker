@@ -297,7 +297,7 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
   p.available,
   b.brand_name AS brand,
   d.department_name AS department,
-  MIN(i.image_url) AS primary_image
+  (SELECT MIN(i.image_url) FROM images i WHERE i.product_id = p.product_id) AS primary_image
 `;
     const [[onSaleRows], [newInRows], [withVideoRows], [campaignHeroRows]] =
       await Promise.all([
@@ -305,9 +305,7 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
           `SELECT ${baseSelect} FROM products p 
           JOIN brands b ON p.brand_id = b.brand_id 
        JOIN departments d ON p.department_id = d.department_id 
-       LEFT JOIN images i ON p.product_id = i.product_id 
        WHERE ${WHERE} AND p.original_price > p.product_price 
-       GROUP BY p.product_id 
        ORDER BY (p.original_price - p.product_price) DESC LIMIT 12`,
           [...params],
         ),
@@ -315,9 +313,7 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
           `SELECT ${baseSelect} FROM products p 
        JOIN brands b ON p.brand_id = b.brand_id 
        JOIN departments d ON p.department_id = d.department_id 
-       LEFT JOIN images i ON p.product_id = i.product_id 
        WHERE ${WHERE} 
-       GROUP BY p.product_id 
        ORDER BY p.created_at DESC LIMIT 15`,
           [...params],
         ),
@@ -325,10 +321,7 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
           `SELECT ${baseSelect} FROM products p 
        JOIN brands b ON p.brand_id = b.brand_id 
        JOIN departments d ON p.department_id = d.department_id 
-       JOIN videos v ON p.product_id = v.product_id 
-       LEFT JOIN images i ON p.product_id = i.product_id 
-       WHERE ${WHERE} 
-       GROUP BY p.product_id 
+       WHERE ${WHERE} AND EXISTS (SELECT 1 FROM videos v WHERE v.product_id = p.product_id) 
        ORDER BY p.created_at DESC LIMIT 20`,
           [...params],
         ),
@@ -336,9 +329,7 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
           `SELECT ${baseSelect} FROM products p 
        JOIN brands b ON p.brand_id = b.brand_id 
        JOIN departments d ON p.department_id = d.department_id 
-       LEFT JOIN images i ON p.product_id = i.product_id 
        WHERE ${WHERE} AND p.is_campaign_hero = 1 
-       GROUP BY p.product_id 
        ORDER BY p.created_at DESC LIMIT 30`,
           [...params],
         ),
@@ -463,11 +454,10 @@ export const getRelatedProducts = async (req: Request, res: Response) => {
     }
     const [relatedRows] = await pool.query<RowDataPacket[]>(
       `SELECT p.product_id AS id, p.brand_ext_id,  p.product_name AS name,  p.product_price AS price,  p.original_price AS originalPrice, p.currency, 
-p.product_link AS link, p.product_color AS color, p.available, b.brand_name AS brand, d.department_name AS department, MIN(i.image_url) AS primary_image 
+p.product_link AS link, p.product_color AS color, p.available, b.brand_name AS brand, d.department_name AS department, (SELECT MIN(i.image_url) FROM images i WHERE i.product_id = p.product_id) AS primary_image 
 FROM products p  JOIN brands b ON p.brand_id = b.brand_id JOIN departments d ON p.department_id = d.department_id
- LEFT JOIN images i ON p.product_id = i.product_id LEFT JOIN sizes s ON p.product_id = s.product_id LEFT JOIN videos v 
- ON p.product_id = v.product_id WHERE p.department_id = ? AND p.category_id = ? AND p.product_id != ? AND p.available = 1
-  GROUP BY p.product_id LIMIT 4`,
+ WHERE p.department_id = ? AND p.category_id = ? AND p.product_id != ? AND p.available = 1
+  LIMIT 4`,
       [product.department_id, product.category_id, id],
     );
     const relatedProducts = await attachImages(relatedRows);
@@ -490,9 +480,9 @@ export const getTrendingProducts = async (req: Request, res: Response) => {
     const WHERE = conditions.join(" AND ");
     const [resultRows] = await pool.query<RowDataPacket[]>(
       `SELECT p.product_id AS id, p.brand_ext_id, p.product_name AS name, p.product_price AS price, p.original_price AS originalPrice,
-  p.currency, p.product_link AS link, p.product_color AS color, p.available, b.brand_name AS brand, d.department_name AS department, MIN(i.image_url) AS primary_image 
-  FROM products p JOIN brands b ON p.brand_id = b.brand_id JOIN departments d ON p.department_id = d.department_id LEFT JOIN images i ON p.product_id = i.product_id
-  WHERE ${WHERE} GROUP BY p.product_id ORDER BY (p.original_price - p.product_price) DESC, p.updated_at DESC LIMIT 12`,
+  p.currency, p.product_link AS link, p.product_color AS color, p.available, b.brand_name AS brand, d.department_name AS department, (SELECT MIN(i.image_url) FROM images i WHERE i.product_id = p.product_id) AS primary_image 
+  FROM products p JOIN brands b ON p.brand_id = b.brand_id JOIN departments d ON p.department_id = d.department_id
+  WHERE ${WHERE} ORDER BY (p.original_price - p.product_price) DESC, p.updated_at DESC LIMIT 12`,
       [...params],
     );
     const results = await attachImages(resultRows);

@@ -87,7 +87,7 @@ export const getDashboard = async (
       `SELECT b.brand_name AS _id, COUNT(p.product_id) AS count FROM products p JOIN brands b
       ON p.brand_id = b.brand_id 
       WHERE p.available = 1
-      GROUP BY b.brand_id
+      GROUP BY b.brand_id, b.brand_name
       ORDER BY count DESC`,
     );
     const [activityLogRows] = await pool.query<RowDataPacket[]>(
@@ -141,14 +141,12 @@ export const getDashboard = async (
     }));
     const [videoProductsRows] = await pool.query<RowDataPacket[]>(
       `SELECT p.product_id AS id, p.product_name AS name, b.brand_name AS brand, p.is_campaign_hero,
-       MIN(i.image_url) AS primary_image,
-       MIN(v.video_url) AS primary_video
+       (SELECT MIN(i.image_url) FROM images i WHERE i.product_id = p.product_id) AS primary_image,
+       (SELECT MIN(v.video_url) FROM videos v WHERE v.product_id = p.product_id) AS primary_video
        FROM products p 
        JOIN brands b ON p.brand_id = b.brand_id
-      JOIN videos v ON p.product_id = v.product_id
-      LEFT JOIN images i ON p.product_id = i.product_id
       WHERE p.available = 1
-      GROUP BY p.product_id
+      AND EXISTS (SELECT 1 FROM videos v WHERE v.product_id = p.product_id)
       LIMIT 100`,
     );
     const videoProducts = videoProductsRows.map((p) => ({
@@ -311,11 +309,9 @@ export const toggleCampaignHero = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const [productRows] = await pool.query<RowDataPacket[]>(
-      `SELECT p.product_id, p.is_campaign_hero, COUNT(v.video_id) AS video_count
-       FROM products p LEFT JOIN videos v
-       ON p.product_id = v.product_id
-       WHERE p.product_id = ?
-       GROUP BY p.product_id`,
+      `SELECT p.product_id, p.is_campaign_hero, (SELECT COUNT(*) FROM videos v WHERE v.product_id = p.product_id) AS video_count
+       FROM products p
+       WHERE p.product_id = ?`,
       [id],
     );
     const product = productRows[0];
