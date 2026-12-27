@@ -12,7 +12,7 @@ const connection = (): PoolOptions => {
       user: env.MYSQL_USER,
       password: env.MYSQL_PASSWORD,
       database: env.MYSQL_DATABASE,
-      ...(env.MYSQL_SSL === "true" && { ssl: { minVersion: "TLSv1.2" } }),
+      ...(env.MYSQL_SSL === "true" && { ssl: { minVersion: "TLSv1.2", verifyIdentity: true } }),
     };
   }
   const url = new URL(env.MYSQL_URL.trim());
@@ -22,7 +22,7 @@ const connection = (): PoolOptions => {
     user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password),
     database: decodeURIComponent(url.pathname.slice(1)),
-    ssl: { minVersion: "TLSv1.2" },
+    ssl: { minVersion: "TLSv1.2", verifyIdentity: true },
   };
 };
 
@@ -38,10 +38,12 @@ export const pool = mysql.createPool({
   },
   // Store and read timestamps as UTC wherever the code runs
   timezone: "Z",
-  // Hosted databases drop idle connections
+  // New connections are the slow and fragile part of a hosted database, so keep
+  // a few open and close them before the server drops them for being idle
   enableKeepAlive: true,
-  maxIdle: 2,
-  idleTimeout: 60000,
+  connectionLimit: 6,
+  idleTimeout: 240000,
+  connectTimeout: 6000,
 });
 
 // NOW() and CURRENT_TIMESTAMP follow the session time zone, so pin it to UTC too
@@ -49,13 +51,26 @@ pool.on("connection", (conn) => {
   conn.query("SET time_zone = '+00:00'");
 });
 
-// A dropped connection to a hosted database can leave a query waiting for
-// minutes. Give up after a few seconds, discard that connection and try reads
-// once more. Writes are never repeated.
-const QUERY_TIMEOUT_MS = 8000;
+// The hosted database sometimes drops a connection without closing it, and the
+// query on it would wait for minutes. Give up early, discard the connection and
+// repeat reads. A write is only repeated when the connection was never made.
+const READ_TIMEOUTS_MS = [2500, 2500, 10000];
+const WRITE_TIMEOUT_MS = 10000;
+const CONNECT_ATTEMPTS = 3;
 
-const runOnce = async (sql: string, values?: unknown) => {
-  const conn = await pool.getConnection();
+const connect = async () => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await pool.getConnection();
+    } catch (err) {
+      const timedOut = (err as { code?: string }).code === "ETIMEDOUT";
+      if (!timedOut || attempt === CONNECT_ATTEMPTS) throw err;
+    }
+  }
+};
+
+const runOnce = async (sql: string, values: unknown, timeoutMs: number) => {
+  const conn = await connect();
   let timer: NodeJS.Timeout | undefined;
   try {
     const result = await Promise.race([
@@ -63,7 +78,7 @@ const runOnce = async (sql: string, values?: unknown) => {
       new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(Object.assign(new Error("Database query timed out"), { fatal: true })),
-          QUERY_TIMEOUT_MS,
+          timeoutMs,
         );
       }),
     ]);
@@ -79,11 +94,13 @@ const runOnce = async (sql: string, values?: unknown) => {
 };
 
 pool.query = (async (sql: string, values?: unknown) => {
-  try {
-    return await runOnce(sql, values);
-  } catch (err) {
-    const lostConnection = (err as { fatal?: boolean }).fatal;
-    if (lostConnection && /^\s*SELECT\b/i.test(sql)) return runOnce(sql, values);
-    throw err;
+  if (!/^\s*SELECT\b/i.test(sql)) return runOnce(sql, values, WRITE_TIMEOUT_MS);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await runOnce(sql, values, READ_TIMEOUTS_MS[attempt]!);
+    } catch (err) {
+      const lostConnection = (err as { fatal?: boolean }).fatal;
+      if (!lostConnection || attempt === READ_TIMEOUTS_MS.length - 1) throw err;
+    }
   }
 }) as typeof pool.query;
