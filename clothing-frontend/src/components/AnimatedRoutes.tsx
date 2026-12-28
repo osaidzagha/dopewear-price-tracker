@@ -10,6 +10,7 @@ import Watchlist from "../pages/Watchlist";
 import AdminDashboard from "../pages/AdminDashboard";
 import OAuthCallback from "../pages/OAuthCallback";
 import VerifyOTP from "../pages/VerifyOTP";
+import NotFound from "../pages/NotFound";
 import Collection from "../pages/Collection";
 import Profile from "../pages/Profile";
 import ForgotPassword from "../pages/ForgotPassword";
@@ -31,6 +32,7 @@ export default function AnimatedRoutes() {
           <Route path="/search" element={<Collection />} />
           <Route path="/collection" element={<Collection />} />
           <Route path="/collection/:type" element={<Collection />} />
+          <Route path="*" element={<NotFound />} />
         </Route>
 
         {/* 🔓 Auth / focus routes (no layout) */}

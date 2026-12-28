@@ -89,11 +89,11 @@ export default function Collection() {
 
   const apiQuery = derivedQuery;
 
-  // Force category mode if we derived a query from the title
+  // Menu links and category links match any of their words. Typed searches
+  // (?q=) need every word, so they must not fall into category mode.
+  const isTypedSearch = Boolean(searchParams.get("q"));
   const effectiveMode =
-    categoryFromUrl || (!categoryFromUrl && apiQuery)
-      ? "category"
-      : modeFromUrl;
+    modeFromUrl || (apiQuery && !isTypedSearch ? "category" : "");
 
   const currentSort = searchParams.get("sort") || "";
   const brandsFromUrl = searchParams.get("brands") || "";

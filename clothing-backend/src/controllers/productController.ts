@@ -11,6 +11,16 @@ const splitParam = (value: unknown): string[] =>
         .filter(Boolean)
     : [];
 
+// The site sends "Men" and "Women", the database stores "MAN" and "WOMAN"
+const DEPARTMENT_NAMES: Record<string, string> = {
+  men: "MAN",
+  man: "MAN",
+  women: "WOMAN",
+  woman: "WOMAN",
+};
+const splitDepartments = (value: unknown): string[] =>
+  splitParam(value).map((d) => DEPARTMENT_NAMES[d.toLowerCase()] ?? d);
+
 // Escape LIKE wildcards so a search for "50%" is treated as plain text
 const likeTerm = (word: string) => `%${word.replace(/[\\%_]/g, "\\$&")}%`;
 
@@ -56,6 +66,73 @@ const TILE_PATTERNS: Record<string, string> = {
   jewelry: "jewelry|jewellery|necklace|earring|ring|bracelet|brooch",
 };
 
+// "Jumpsuit with belt" is a jumpsuit, so only the words before "with" count
+const NAME_HEAD = "SUBSTRING_INDEX(LOWER(p.product_name), ' with ', 1)";
+
+// "bags" -> "bag", "dresses" -> "dress". "shorts" stays: "short" is a length
+export const singular = (word: string): string => {
+  if (word.length < 4 || /^shorts$/i.test(word) || /ss$/i.test(word))
+    return word;
+  return /(ss|sh|ch|x)es$/i.test(word)
+    ? word.replace(/es$/i, "")
+    : word.replace(/s$/i, "");
+};
+
+// Words that mean the product is something else, even though the name matches.
+// A "shirt dress" is a dress, not a shirt.
+const CATEGORY_EXCLUDES: Record<string, string> = {
+  trouser: "short shorts suit blazer dress skirt",
+  pant: "short shorts suit blazer dress skirt",
+  jean: "short shorts skirt dress jacket shirt",
+  shorts: "jacket coat boot skirt dress",
+  shirt: "jacket coat blazer dress skirt pant trouser",
+  top: "jacket coat bag handle stitched shoe sneaker trainer skirt pant",
+  jacket: "shirt dress skirt pant blazer suit",
+  blazer: "bomber puffer",
+  coat: "shirt dress skirt pant",
+  dress: "shirt pant trouser shoe boot sneaker",
+  suit: "swimsuit tracksuit bodysuit jumpsuit",
+  boot: "jean pant trouser skirt dress shirt jacket bag",
+  shoe: "jean pant trouser skirt dress shirt jacket bag horn",
+  sneaker: "jean pant trouser skirt dress shirt jacket bag",
+  sandal: "hair clip earring necklace bracelet belt bag dress skirt",
+  bag: "jean pant trouser skirt dress shirt jacket boot shoe",
+  belt: "jean pant trouser skirt dress shirt jacket coat bag",
+  tie: "dye waist front dress shirt blouse pant",
+  chain: "bag shoe boot loafer",
+  ring: "zip detail bag shoe neck",
+  heel: "sneaker trainer",
+};
+
+// Whole words only, singular or plural
+const wordPattern = (words: string[]): string =>
+  `(^|[^a-z0-9])(${words
+    .map((w) => w.replace(/[^a-z0-9-]/g, "").replace(/-/g, "[- ]?"))
+    .filter(Boolean)
+    .join("|")})(s|es)?([^a-z0-9]|$)`;
+
+export const buildCategoryPatterns = (
+  search: string,
+): { include: string | null; exclude: string | null } => {
+  const terms = [
+    ...new Set(
+      search
+        .toLowerCase()
+        .split(/\s+/)
+        .map(singular)
+        .filter((w) => /[a-z0-9]/.test(w)),
+    ),
+  ];
+  if (terms.length === 0) return { include: null, exclude: null };
+  const excluded = [
+    ...new Set(terms.flatMap((t) => CATEGORY_EXCLUDES[t]?.split(" ") ?? [])),
+  ].filter((w) => !terms.includes(w));
+  return {
+    include: wordPattern(terms),
+    exclude: excluded.length ? wordPattern(excluded) : null,
+  };
+};
+
 const buildProductFilter = (query: Request["query"]) => {
   const conditions: string[] = [];
   const params: any[] = [];
@@ -68,7 +145,7 @@ const buildProductFilter = (query: Request["query"]) => {
     params.push(brands);
   }
 
-  const departments = splitParam(query.departments);
+  const departments = splitDepartments(query.departments);
   if (departments.length) {
     conditions.push("d.department_name IN (?)");
     params.push(departments);
@@ -104,14 +181,27 @@ const buildProductFilter = (query: Request["query"]) => {
     );
   }
 
-  // Every word must appear in at least one searchable column
   const search = String(query.search || query.q || "").trim();
-  for (const word of search.split(/\s+/).filter(Boolean)) {
-    conditions.push(
-      "(p.product_name LIKE ? OR b.brand_name LIKE ? OR p.product_color LIKE ? OR c.category_name LIKE ?)",
-    );
-    const term = likeTerm(word);
-    params.push(term, term, term, term);
+  if (query.mode === "category") {
+    // Menu links send a list of similar words: any of them is a match
+    const { include, exclude } = buildCategoryPatterns(search);
+    if (include) {
+      conditions.push(`${NAME_HEAD} REGEXP ?`);
+      params.push(include);
+    }
+    if (exclude) {
+      conditions.push(`${NAME_HEAD} NOT REGEXP ?`);
+      params.push(exclude);
+    }
+  } else {
+    // Typed searches: every word must appear in at least one searchable column
+    for (const word of search.split(/\s+/).filter(Boolean)) {
+      conditions.push(
+        "(p.product_name LIKE ? OR b.brand_name LIKE ? OR p.product_color LIKE ? OR c.category_name LIKE ?)",
+      );
+      const term = likeTerm(singular(word));
+      params.push(term, term, term, term);
+    }
   }
 
   return { where: conditions.length ? conditions.join(" AND ") : "1 = 1", params };
@@ -157,7 +247,7 @@ export const getProducts = async (req: Request, res: Response) => {
                   d.department_name AS department, c.category_name AS category
            ${PRODUCT_FROM}
            WHERE ${where}
-           ORDER BY ${orderBy}, p.product_id DESC
+           ORDER BY p.available DESC, ${orderBy}, p.product_id DESC
            LIMIT ? OFFSET ?`,
           [...params, limit, offset],
         ),
@@ -282,7 +372,7 @@ export const getFeaturedProducts = async (req: Request, res: Response) => {
     const params: any[] = [];
     if (req.query.departments) {
       conditions.push("d.department_name IN (?)");
-      params.push(splitParam(req.query.departments));
+      params.push(splitDepartments(req.query.departments));
     }
     const WHERE = conditions.join(" AND ");
     const baseSelect = `
@@ -476,7 +566,7 @@ export const getTrendingProducts = async (req: Request, res: Response) => {
     const params: any[] = [];
     if (req.query.departments) {
       conditions.push("d.department_name IN (?)");
-      params.push(splitParam(req.query.departments));
+      params.push(splitDepartments(req.query.departments));
     }
     const WHERE = conditions.join(" AND ");
     const [resultRows] = await pool.query<RowDataPacket[]>(

@@ -33,6 +33,8 @@ export const CategoryNav: React.FC = () => {
         break;
       case "sale":
         params.set("onSale", "true");
+        if (item.q) params.set("search", item.q);
+        params.set("mode", "category");
         break;
       case "newest":
         params.set("sort", "newest");
