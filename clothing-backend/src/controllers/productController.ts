@@ -83,7 +83,7 @@ export const singular = (word: string): string => {
 const CATEGORY_EXCLUDES: Record<string, string> = {
   trouser: "short shorts suit blazer dress skirt",
   pant: "short shorts suit blazer dress skirt",
-  jean: "short shorts skirt dress jacket shirt",
+  jean: "short shorts skirt dress jacket shirt cap hat bag shoe",
   shorts: "jacket coat boot skirt dress",
   shirt: "jacket coat blazer dress skirt pant trouser",
   top: "jacket coat bag handle stitched shoe sneaker trainer skirt pant",
@@ -97,10 +97,14 @@ const CATEGORY_EXCLUDES: Record<string, string> = {
   sneaker: "jean pant trouser skirt dress shirt jacket bag",
   sandal: "hair clip earring necklace bracelet belt bag dress skirt",
   bag: "jean pant trouser skirt dress shirt jacket boot shoe",
-  belt: "jean pant trouser skirt dress shirt jacket coat bag",
+  denim: "cap hat bag shoe sneaker trainer",
+  knit: "beanie hat cap scarf glove bag",
+  knitwear: "beanie hat cap scarf glove bag",
+  choker: "bodysuit top dress",
+  belt: "jumpsuit jean pant trouser skirt dress shirt jacket coat bag",
   tie: "dye waist front dress shirt blouse pant",
   chain: "bag shoe boot loafer",
-  ring: "zip detail bag shoe neck",
+  ring: "zip detail bag shoe neck swimsuit bikini",
   heel: "sneaker trainer",
 };
 
