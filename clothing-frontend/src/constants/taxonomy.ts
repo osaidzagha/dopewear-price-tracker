@@ -170,7 +170,7 @@ export const TAXONOMY: TopCategory[] = [
       {
         label: "Boots",
         type: "search",
-        q: "boot chelsea chukka ankle booties wellington combat",
+        q: "boot bootie chelsea chukka wellington",
       },
       {
         label: "Sneakers & Trainers",

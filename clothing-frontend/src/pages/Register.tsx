@@ -11,8 +11,8 @@ const API_BASE =
 const RULES = [
   {
     id: "length",
-    label: "At least 6 characters",
-    test: (p: string) => p.length >= 6,
+    label: "At least 8 characters",
+    test: (p: string) => p.length >= 8,
   },
   {
     id: "upper",
@@ -214,7 +214,7 @@ const Register = () => {
                   onFocus={() => setPasswordFocused(true)}
                   required
                   autoComplete="new-password"
-                  placeholder="Min. 6 characters"
+                  placeholder="Min. 8 characters"
                   className="w-full bg-transparent border border-borderLight dark:border-borderLight-dark px-4 py-3 pr-12 text-textPrimary dark:text-textPrimary-dark font-sans text-sm focus:outline-none focus:border-textPrimary dark:focus:border-textPrimary-dark transition-colors duration-200 placeholder:text-textMuted/40"
                 />
                 <button
