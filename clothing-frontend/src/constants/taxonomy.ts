@@ -247,8 +247,6 @@ export const TAXONOMY: TopCategory[] = [
         type: "search",
         q: "wallet cardholder coin purse",
       },
-      { label: "Watches", type: "search", q: "watch timepiece chronograph" },
-      { label: "Umbrellas", type: "search", q: "umbrella parasol" },
       {
         label: "New Arrivals in Accessories",
         type: "newest",
@@ -300,7 +298,7 @@ export const TAXONOMY: TopCategory[] = [
       {
         label: "Belt Bags",
         type: "search",
-        q: "beltbag fannypack bumbag",
+        q: "belt-bag fanny-pack bum-bag",
       },
       {
         label: "Briefcases & Work Bags",
